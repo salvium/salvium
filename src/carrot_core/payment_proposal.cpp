@@ -101,7 +101,7 @@ static mx25519_pubkey get_enote_ephemeral_pubkey(const janus_anchor_t randomness
 }
 //-------------------------------------------------------------------------------------------------------------------
 //-------------------------------------------------------------------------------------------------------------------
-static void get_normal_proposal_ecdh_parts(const CarrotPaymentProposalV1 &proposal,
+void get_normal_proposal_ecdh_parts(const CarrotPaymentProposalV1 &proposal,
     const input_context_t &input_context,
     mx25519_pubkey &enote_ephemeral_pubkey_out,
     mx25519_pubkey &s_sender_receiver_unctx_out)
@@ -232,7 +232,9 @@ bool operator==(const CarrotPaymentProposalSelfSendV1 &a, const CarrotPaymentPro
            a.enote_type                       == b.enote_type &&
            a.internal_message                 == b.internal_message &&
            a.asset_type                       == b.asset_type &&
-           0 == memcmp(&a.enote_ephemeral_pubkey, &b.enote_ephemeral_pubkey, sizeof(mx25519_pubkey));
+           a.enote_ephemeral_pubkey.has_value() == b.enote_ephemeral_pubkey.has_value() &&
+           (!a.enote_ephemeral_pubkey || 0 == memcmp(a.enote_ephemeral_pubkey->data,
+               b.enote_ephemeral_pubkey->data, sizeof(mx25519_pubkey)));
 }
 //-------------------------------------------------------------------------------------------------------------------
 crypto::secret_key get_enote_ephemeral_privkey(const CarrotPaymentProposalV1 &proposal,
@@ -685,8 +687,7 @@ void get_output_proposal_internal_v1(const CarrotPaymentProposalSelfSendV1 &prop
 //-------------------------------------------------------------------------------------------------------------------
 CarrotPaymentProposalV1 gen_carrot_payment_proposal_v1(const bool is_subaddress,
     const bool has_payment_id,
-    const rct::xmr_amount amount,
-    const std::size_t num_random_memo_elements)
+    const rct::xmr_amount amount)
 {
     CarrotPaymentProposalV1 temp;
 

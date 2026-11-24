@@ -31,6 +31,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -45,9 +49,12 @@
 
 #include "tx_pool.h"
 #include "blockchain.h"
+#include "lineage_audit_policy.h"
+#include "audit_review.h"
 #include "tx_rules_engine.h"
 #include "tx_rules_adapters.h"
 #include "tx_verification_utils.h"
+#include "tx_sanity_check.h"
 
 #include "blockchain_db/locked_txn.h"
 #include "blockchain_db/blockchain_db.h"
@@ -87,6 +94,7 @@
 
 using namespace crypto;
 
+#include "serialization/binary_utils.h"
 //#include "serialization/json_archive.h"
 
 /* TODO:
@@ -103,6 +111,66 @@ extern "C" void slow_hash_free_state();
 DISABLE_VS_WARNINGS(4267)
 
 #define MERROR_VER(x) MCERROR("verify", x)
+
+namespace
+{
+  bool audit_trace_enabled()
+  {
+    static const bool enabled = std::getenv("SALVIUM_AUDIT_TRACE") != nullptr;
+    return enabled;
+  }
+
+  void audit_block_step(uint64_t height, const char *step, const char *status = "PASS")
+  {
+    if (audit_trace_enabled())
+      std::cout << "AUDIT_BLOCK height=" << height << " step=" << step
+                << " status=" << status << std::endl;
+  }
+
+  const char *audit_tx_type_name(cryptonote::transaction_type type)
+  {
+    switch (type)
+    {
+      case cryptonote::MINER: return "MINER";
+      case cryptonote::PROTOCOL: return "PROTOCOL";
+      case cryptonote::TRANSFER: return "TRANSFER";
+      case cryptonote::CONVERT: return "CONVERT";
+      case cryptonote::BURN: return "BURN";
+      case cryptonote::STAKE: return "STAKE";
+      case cryptonote::RETURN: return "RETURN";
+      case cryptonote::AUDIT: return "AUDIT";
+      case cryptonote::CREATE_TOKEN: return "CREATE_TOKEN";
+      case cryptonote::ROLLUP: return "ROLLUP";
+      default: return "UNKNOWN";
+    }
+  }
+
+  const char *audit_rct_type_name(uint8_t type)
+  {
+    switch (type)
+    {
+      case rct::RCTTypeNull: return "NULL";
+      case rct::RCTTypeFull: return "FULL";
+      case rct::RCTTypeSimple: return "SIMPLE";
+      case rct::RCTTypeBulletproof: return "BULLETPROOF";
+      case rct::RCTTypeBulletproof2: return "BULLETPROOF2";
+      case rct::RCTTypeCLSAG: return "CLSAG";
+      case rct::RCTTypeBulletproofPlus: return "BULLETPROOF_PLUS";
+      case rct::RCTTypeFullProofs: return "FULL_PROOFS";
+      case rct::RCTTypeSalviumZero: return "SALVIUM_ZERO";
+      case rct::RCTTypeSalviumOne: return "SALVIUM_ONE";
+      default: return "UNKNOWN";
+    }
+  }
+
+  void audit_tx_step(uint64_t height, const crypto::hash &txid, const char *step,
+                     const std::string &details = std::string())
+  {
+    if (audit_trace_enabled())
+      std::cout << "AUDIT_TX height=" << height << " tx=" << txid
+                << " step=" << step << details << " status=PASS" << std::endl;
+  }
+}
 
 // used to overestimate the block reward when estimating a per kB to use
 #define BLOCK_REWARD_OVERESTIMATE (10 * 1000000000000)
@@ -271,6 +339,12 @@ bool Blockchain::init(BlockchainDB* db, const network_type nettype, bool offline
   if (!db->is_open())
   {
     LOG_ERROR("Attempted to init Blockchain with unopened DB");
+    delete db;
+    return false;
+  }
+  if (lineage_policy::public_enrollment && m_lineage_audit.activation() && db->get_blockchain_pruning_seed())
+  {
+    MERROR("SAL1 audit requires unpruned historical transactions; restore or resync an unpruned database before enabling the audit fork");
     delete db;
     return false;
   }
@@ -445,6 +519,12 @@ bool Blockchain::init(BlockchainDB* db, const network_type nettype, bool offline
 
   // Preload the yield_block_info cache
   rebuild_ybi_cache();
+
+  // Complete the costly historical emission reconstruction before RPC/P2P
+  // services accept work. Otherwise the first owner enrollment can hold the
+  // blockchain lock for minutes and time out at the wallet.
+  if (lineage_policy::public_enrollment || lineage_policy::consensus_enforcement)
+    m_lineage_audit.sync(*m_db, m_nettype);
 
   return true;
 }
@@ -652,7 +732,6 @@ block Blockchain::pop_block_from_blockchain()
     MWARNING(pruned << " pruned txes could not be added back to the txpool");
 
   m_blocks_longhash_table.clear();
-  m_scan_table.clear();
   m_blocks_txs_check.clear();
 
   uint64_t top_block_height;
@@ -1387,7 +1466,21 @@ bool Blockchain::prevalidate_miner_transaction(const block& b, uint64_t height, 
   if (hf_version >= HF_VERSION_CARROT)
   {
     // Scale extra limit by number of outputs since Carrot requires 1 32-byte ephemeral pubkey per output (for Janus).
-    const std::size_t max_extra_size = 1060 + b.miner_tx.vout.size() * 32; //(1+32) + (1+1+16*32) + (1+16*32) = 1060
+    std::size_t max_extra_size = 1060 + b.miner_tx.vout.size() * 32; //(1+32) + (1+1+16*32) + (1+16*32) = 1060
+    if ((lineage_policy::public_enrollment && m_lineage_audit.active(height)) || m_private_audit.active(height)) {
+      std::vector<tx_extra_field> fields;
+      if (!parse_tx_extra(b.miner_tx.extra, fields)) return false;
+      size_t audit_bytes = 0;
+      for (const auto& field : fields) if (boost::get<tx_extra_lineage_audit>(&field) || boost::get<tx_extra_audit_clearance>(&field)) {
+        const auto size = t_serializable_object_to_blob(field).size();
+        if (size > lineage_limits::max_bytes - audit_bytes) {
+          MERROR("miner audit extra exceeds aggregate byte limit");
+          return false;
+        }
+        audit_bytes += size;
+      }
+      max_extra_size += audit_bytes;
+    }
     if (!(b.miner_tx.extra.size() < max_extra_size)) { MERROR("miner transaction extra too big"); return false; }
 
     if (b.miner_tx.vout.size() > MAX_MINER_VOUTS) { MERROR("too many miner transaction outputs"); return false; }
@@ -1404,6 +1497,11 @@ bool Blockchain::prevalidate_miner_transaction(const block& b, uint64_t height, 
 bool Blockchain::prevalidate_protocol_transaction(const block& b, uint64_t height, uint8_t hf_version)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
+  if (m_private_audit.active(height)) {
+    std::vector<tx_extra_field> fields;
+    if (!parse_tx_extra(b.protocol_tx.extra, fields)) return false;
+    for (const auto& field : fields) if (boost::get<tx_extra_audit_clearance>(&field)) return false;
+  }
   if (height == 0) {
     // Genesis block exception
     CHECK_AND_ASSERT_MES(b.protocol_tx.version == 1, false, "Invalid genesis protocol transaction version");
@@ -1462,7 +1560,7 @@ bool Blockchain::prevalidate_protocol_transaction(const block& b, uint64_t heigh
   return true;
 }
 //------------------------------------------------------------------
-std::tuple<bool, size_t> Blockchain::validate_treasury_payout(const transaction& tx, const std::tuple<std::string, std::string, std::string, std::string>& treasury_data, uint8_t hf_version) const {
+std::tuple<bool, size_t> Blockchain::validate_treasury_payout(const transaction& tx, const std::tuple<std::string, std::string, std::string, std::string>& treasury_data, uint8_t hf_version) {
 
   // find the treasury output
   const auto [tx_key, onetime_address, anchor_enc, viewtag] = treasury_data;
@@ -1551,13 +1649,25 @@ std::tuple<bool, size_t> Blockchain::validate_treasury_payout(const transaction&
 // This function validates the miner transaction reward
 bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version)
 {
+  return validate_miner_reward(b, cumulative_block_weight, fee, base_reward, already_generated_coins,
+      partial_block_reward, version, m_nettype, m_current_block_cumul_weight_median);
+}
+//------------------------------------------------------------------
+// Shared by block validation and historical wallet audit. The caller supplies
+// the reconstructed emission and median, so database supply totals confer no trust.
+bool Blockchain::validate_miner_reward(const block& b, size_t cumulative_block_weight, uint64_t fee,
+    uint64_t& base_reward, uint64_t already_generated_coins, bool& partial_block_reward,
+    uint8_t version, network_type nettype, uint64_t median_weight)
+{
   LOG_PRINT_L3("Blockchain::" << __func__);
+
+  if (b.miner_tx.vin.size() != 1) return false;
 
   // check for treasury payouts
   const txin_gen* miner_gen = boost::get<txin_gen>(&b.miner_tx.vin[0]);
   if (!miner_gen) { MERROR("Miner transaction vin[0] is not txin_gen"); return false; }
   const uint64_t height = miner_gen->height;
-  const auto treasury_payout_data = get_config(m_nettype).TREASURY_SAL1_MINT_OUTPUT_DATA;
+  const auto treasury_payout_data = get_config(nettype).TREASURY_SAL1_MINT_OUTPUT_DATA;
   const bool treasury_payout_exists = (treasury_payout_data.count(height) == 1);
   size_t treasury_index_in_tx_outputs = 0;
   if (treasury_payout_exists) {
@@ -1587,7 +1697,6 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
   partial_block_reward = false;
 
   // Make sure the TOTAL REWARD is correct
-  uint64_t median_weight = m_current_block_cumul_weight_median;
   if (!get_block_reward(median_weight, cumulative_block_weight, already_generated_coins, base_reward, version))
   {
     MERROR_VER("block weight " << cumulative_block_weight << " is bigger than allowed for this blockchain");
@@ -1624,7 +1733,8 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
   case HF_VERSION_ENABLE_TOKENS:
   case HF_VERSION_REJECT_CLEARTEXT_AMOUNTS:
   case HF_VERSION_REJECT_POISONED_REFS:
-    // HF11-13: block reward split is 60% miner + 25% treasury + 15% staker (amount_burnt)
+  case lineage_policy::fork_version:
+    // HF14 retains the HF13 reward and treasury validation rules.
     if (already_generated_coins != 0) {
 
       // Validate treasury share: one output must equal block_reward * 25 / 100
@@ -1632,11 +1742,9 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
       // Validate staker share: amount_burnt == block_reward * 15 / 100
       uint64_t expected_staker_block_reward = (money_in_use - expected_treasury_block_reward) * BLOCK_REWARD_STAKER_PCT / 100;
       if (expected_staker_block_reward != b.miner_tx.amount_burnt) { MERROR("miner_transaction has incorrect amount_burnt for HF11 (expected " << expected_staker_block_reward << ", got " << b.miner_tx.amount_burnt << ")"); return false; }
-      uint64_t expected_miner_block_reward = money_in_use - b.miner_tx.amount_burnt - expected_treasury_block_reward;
-
       // treasury_destination
       address_parse_info treasury_addr_info;
-      bool addr_ok = cryptonote::get_account_address_from_str(treasury_addr_info, m_nettype, get_config(m_nettype).TREASURY_ADDRESS_CARROT);
+      bool addr_ok = cryptonote::get_account_address_from_str(treasury_addr_info, nettype, get_config(nettype).TREASURY_ADDRESS_CARROT);
       CHECK_AND_ASSERT_MES(addr_ok, false, "Failed to parse treasury address for validation");
 
       carrot::CarrotDestinationV1 treasury_destination;
@@ -1755,52 +1863,54 @@ bool Blockchain::validate_protocol_transaction(const block& b, uint64_t height, 
 
   // Can we have matured STAKE transactions yet?
   uint64_t stake_lock_period = get_config(m_nettype).STAKE_LOCK_PERIOD;
-  if (height <= stake_lock_period) {
-    if (b.protocol_tx.vout.size() != 0) { MERROR("protocol transaction in the block has outputs"); return false; }
-    return true;
-  }
 
-  // Get the staking data for the block that matured this time
-  cryptonote::yield_block_info ybi_matured;
+  // Collect matured yield payouts only once the stake lock period has elapsed.
+  // Prior to that, protocol outputs may still be present for other protocol events (e.g. CREATE_TOKEN).
   std::vector<std::pair<yield_tx_info, uint64_t>> yield_payouts;
   std::vector<std::pair<yield_tx_info_carrot, uint64_t>> carrot_yield_payouts;
-  uint64_t matured_height = height - stake_lock_period - 1;
-  bool ok = get_ybi_entry(matured_height, ybi_matured);
-  if (!ok) {
-    LOG_ERROR("Block at height: " << height << " - Failed to obtain yield block information - aborting");
-    return false;
-  } else if (ybi_matured.locked_coins_this_block == 0) {
-    LOG_PRINT_L1("Block at height: " << height << " - no yield payouts due - skipping");
-  } else {
-    // Iterate over the cached data for block yield, calculating the yield payouts due
-    if (get_ideal_hard_fork_version(matured_height) >= HF_VERSION_CARROT) {
-      if (!calculate_yield_payouts(matured_height, carrot_yield_payouts)) {
-        LOG_ERROR("Block at height: " << height << " - Failed to obtain carrot yield payout information - aborting");
-        return false;
-      }
-
-      // Get the YIELD TX information for matured pre-carrot staked coins - should not be any
-      std::vector<cryptonote::yield_tx_info> yield_entries;
-      m_db->get_yield_tx_info(matured_height, yield_entries);
-      if (yield_entries.size() != 0) {
-        LOG_ERROR("Block at height: " << height << " - Both carrot and pre-carrot yield payout information found - aborting");
-        return false;
-      }
-
+  if (lineage_policy::consensus_enforcement && m_lineage_audit.active(height)) {
+    if (!calculate_lineage_yield_payouts(height, carrot_yield_payouts)) return false;
+  } else if (height > stake_lock_period) {
+    cryptonote::yield_block_info ybi_matured;
+    const uint64_t matured_height = height - stake_lock_period - 1;
+    const bool ok = get_ybi_entry(matured_height, ybi_matured);
+    if (!ok) {
+      LOG_ERROR("Block at height: " << height << " - Failed to obtain yield block information - aborting");
+      return false;
+    } else if (ybi_matured.locked_coins_this_block == 0) {
+      LOG_PRINT_L1("Block at height: " << height << " - no yield payouts due - skipping");
     } else {
-      if (!calculate_yield_payouts(matured_height, yield_payouts)) {
-        LOG_ERROR("Block at height: " << height << " - Failed to obtain yield payout information - aborting");
-        return false;
-      }
+      // Iterate over the cached data for block yield, calculating the yield payouts due
+      if (get_ideal_hard_fork_version(matured_height) >= HF_VERSION_CARROT) {
+        if (!calculate_yield_payouts(matured_height, carrot_yield_payouts)) {
+          LOG_ERROR("Block at height: " << height << " - Failed to obtain carrot yield payout information - aborting");
+          return false;
+        }
 
-      // Get the YIELD TX information for matured carrot staked coins - should not be any
-      std::vector<cryptonote::yield_tx_info_carrot> yield_entries;
-      m_db->get_carrot_yield_tx_info(matured_height, yield_entries);
-      if (yield_entries.size() != 0) {
-        LOG_ERROR("Block at height: " << height << " - Both carrot and pre-carrot yield payout information found - aborting");
-        return false;
+        // Get the YIELD TX information for matured pre-carrot staked coins - should not be any
+        std::vector<cryptonote::yield_tx_info> yield_entries;
+        m_db->get_yield_tx_info(matured_height, yield_entries);
+        if (yield_entries.size() != 0) {
+          LOG_ERROR("Block at height: " << height << " - Both carrot and pre-carrot yield payout information found - aborting");
+          return false;
+        }
+
+      } else {
+        if (!calculate_yield_payouts(matured_height, yield_payouts)) {
+          LOG_ERROR("Block at height: " << height << " - Failed to obtain yield payout information - aborting");
+          return false;
+        }
+
+        // Get the YIELD TX information for matured carrot staked coins - should not be any
+        std::vector<cryptonote::yield_tx_info_carrot> yield_entries;
+        m_db->get_carrot_yield_tx_info(matured_height, yield_entries);
+        if (yield_entries.size() != 0) {
+          LOG_ERROR("Block at height: " << height << " - Both carrot and pre-carrot yield payout information found - aborting");
+          return false;
+        }
       }
     }
+
   }
 
   // Get the audit data for the block that matures at this height
@@ -1817,7 +1927,7 @@ bool Blockchain::validate_protocol_transaction(const block& b, uint64_t height, 
       // Found a matching audit
       // Maturing height was during an audit - process accordingly
       cryptonote::audit_block_info abi_matured;
-      ok = get_abi_entry(matured_audit_height, abi_matured);
+      bool ok = get_abi_entry(matured_audit_height, abi_matured);
       if (!ok) {
         LOG_PRINT_L1("Block at height: " << height << " - failed to obtain audit block information - aborting");
         return false;
@@ -2316,7 +2426,8 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
 
   cryptonote::yield_block_info ybi_matured;
   bool ok = get_ybi_entry(start_height, ybi_matured);
-  if (ok && ybi_matured.locked_coins_this_block > 0) {
+  if ((lineage_policy::consensus_enforcement && m_lineage_audit.active(height)) ||
+      (ok && ybi_matured.locked_coins_this_block > 0)) {
 
     // Work out what the asset_type should be based on height of submission
     uint8_t hf_submitted = m_hardfork->get_ideal_version(start_height);
@@ -2324,7 +2435,9 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     // Iterate over the cached data for block yield, calculating the yield payouts due
     std::vector<std::pair<yield_tx_info, uint64_t>> yield_payouts;
     std::vector<std::pair<yield_tx_info_carrot, uint64_t>> carrot_yield_payouts;
-    if (hf_submitted >= HF_VERSION_CARROT) {
+    if (lineage_policy::consensus_enforcement && m_lineage_audit.active(height)) {
+      if (!calculate_lineage_yield_payouts(height, carrot_yield_payouts)) return false;
+    } else if (hf_submitted >= HF_VERSION_CARROT) {
       if (!calculate_yield_payouts(start_height, carrot_yield_payouts)) {
         LOG_ERROR("Failed to obtain yield payout information - aborting");
         return false;
@@ -2343,7 +2456,7 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
         entry.amount_burnt = yield_entry.second;
         entry.amount_minted = 0;
         entry.amount_slippage_limit = 0;
-        if (hf_submitted >= HF_VERSION_SALVIUM_ONE_PROOFS) {
+        if (m_hardfork->get_ideal_version(yield_entry.first.block_height) >= HF_VERSION_SALVIUM_ONE_PROOFS) {
           entry.source_asset = "SAL1";
           entry.destination_asset = "SAL1";
         } else {
@@ -2353,7 +2466,7 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
         entry.return_address = yield_entry.first.return_address;
         entry.type = cryptonote::transaction_type::STAKE;
         entry.return_pubkey = yield_entry.first.return_pubkey;
-        entry.origin_height = start_height;
+        entry.origin_height = yield_entry.first.block_height;
         entry.return_view_tag = yield_entry.first.return_view_tag;
         entry.return_anchor_enc = yield_entry.first.return_anchor_enc;
         entry.is_carrot = true;
@@ -2545,8 +2658,77 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
   uint8_t hf_version = b.major_version;
   size_t max_outs = hf_version >= HF_VERSION_ENABLE_TOKENS ? 3 : (hf_version >= 4 ? 1 : 11);
 
+  blobdata lineage_extra;
+  const bool canonical_parent = !from_block || (m_db->height() &&
+      *from_block == m_db->get_block_hash_from_height(m_db->height() - 1));
+  if (lineage_policy::public_enrollment && canonical_parent && m_lineage_audit.enrollment_open(height)) {
+    load_lineage_queue();
+    m_lineage_audit.sync(*m_db, m_nettype);
+    // Pack independent wallet batches while preserving their original bytes
+    // and confirmation IDs. A large wallet and many small wallets share the
+    // same aggregate carrier and verification limits.
+    while (!m_lineage_pending_disclosures.empty()) {
+      std::vector<std::string> selected;
+      size_t proofs = 0, bytes = 0;
+      for (const auto& data : m_lineage_pending_disclosures) {
+        lineage_enrollment batch;
+        if (!serialization::parse_binary(data, batch)) break;
+        const auto extra = t_serializable_object_to_blob(tx_extra_field{tx_extra_lineage_audit{data}});
+        if (batch.outputs.size() > lineage_limits::max_outputs - proofs ||
+            extra.size() > lineage_limits::max_bytes - bytes) break;
+        proofs += batch.outputs.size(); bytes += extra.size();
+        selected.push_back(extra);
+      }
+      std::string reason;
+      while (!selected.empty()) {
+        lineage_extra.clear();
+        for (const auto& extra : selected) lineage_extra += extra;
+        block probe;
+        probe.miner_tx.extra.assign(lineage_extra.begin(), lineage_extra.end());
+        if (m_lineage_audit.validate_disclosure(*m_db, m_nettype, probe, reason)) break;
+        // The combined funding budget may be smaller than the proof carrier.
+        // Try a prefix, retaining every unmined batch for subsequent blocks.
+        // Budget checks precede expensive verification; retries are logarithmic.
+        if (selected.size() == 1) { selected.clear(); break; }
+        selected.resize(selected.size() / 2);
+      }
+      if (!selected.empty()) break;
+      const auto& data = m_lineage_pending_disclosures.front();
+      const auto id = crypto::cn_fast_hash(data.data(), data.size());
+      if (!reason.empty()) MWARNING("Discarding stale audit enrollment: " << reason);
+      boost::system::error_code remove_error;
+      boost::filesystem::remove(lineage_queue_path(id), remove_error);
+      m_lineage_pending_disclosures.pop_front();
+      lineage_extra.clear();
+    }
+  }
+  if (canonical_parent && m_private_audit.active(height)) {
+    audit_clearance_batch combined;
+    std::set<std::tuple<std::string, uint32_t, bool>> seen;
+    for (const auto& data : pending_audit_clearances()) {
+      audit_clearance_batch batch;
+      if (!serialization::parse_binary(data, batch)) continue;
+      for (const auto& c : batch.certificates) {
+        if (combined.certificates.size() >= lineage_limits::max_outputs) break;
+        if (seen.emplace(epee::string_tools::pod_to_hex(c.transaction), c.output_index, c.stake).second)
+          combined.certificates.push_back(c);
+      }
+    }
+    if (!combined.certificates.empty()) {
+      const auto extra = t_serializable_object_to_blob(tx_extra_field{tx_extra_audit_clearance{
+          t_serializable_object_to_blob(combined)}});
+      CHECK_AND_ASSERT_MES(extra.size() <= lineage_limits::max_bytes, false, "Clearance template carrier too large");
+      lineage_extra += extra;
+    }
+  }
+  const auto add_lineage_extra = [&]() {
+    b.miner_tx.extra.insert(b.miner_tx.extra.end(), lineage_extra.begin(), lineage_extra.end());
+    b.miner_tx.invalidate_hashes();
+  };
+
   bool r = construct_miner_tx(height, median_weight, already_generated_coins, txs_weight, fee, miner_address, miner_reward_tx_key, b.miner_tx, m_nettype, m_hardfork->get_hardforks(), ex_nonce, max_outs, hf_version);
   CHECK_AND_ASSERT_MES(r, false, "Failed to construct miner tx, first chance");
+  add_lineage_extra();
   size_t cumulative_weight = txs_weight + get_transaction_weight(b.miner_tx);
 #if defined(DEBUG_CREATE_BLOCK_TEMPLATE)
   MDEBUG("Creating block template: miner tx weight " << get_transaction_weight(b.miner_tx) <<
@@ -2557,6 +2739,7 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     r = construct_miner_tx(height, median_weight, already_generated_coins, cumulative_weight, fee, miner_address, miner_reward_tx_key, b.miner_tx, m_nettype, m_hardfork->get_hardforks(), ex_nonce, max_outs, hf_version);
 
     CHECK_AND_ASSERT_MES(r, false, "Failed to construct miner tx, second chance");
+    add_lineage_extra();
     size_t coinbase_weight = get_transaction_weight(b.miner_tx);
     if (coinbase_weight > cumulative_weight - txs_weight)
     {
@@ -3123,15 +3306,6 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
         resolved_output_ids.push_back(m_db->get_output_id_by_asset_index(req.asset_type, i.index));
     }
 
-    // For outputs where the wallet provided its own key (to avoid stale index lookup),
-    // we need to resolve the output ID from the key. Store the key for later use.
-    std::vector<boost::optional<crypto::public_key>> provided_keys(req.outputs.size());
-    for (size_t i = 0; i < req.outputs.size(); ++i)
-    {
-      if (req.outputs[i].key_set())
-        provided_keys[i] = req.outputs[i].key;
-    }
-
     m_db->get_output_data_by_id(resolved_output_ids, data);
 
     if (data.size() != req.outputs.size())
@@ -3149,7 +3323,7 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
       asset_indices.reserve(req.outputs.size());
       for (size_t i = 0; i < req.outputs.size(); ++i)
       {
-        if (!req.outputs[i].is_global_out && !req.outputs[i].key_set())
+        if (!req.outputs[i].is_global_out)
           asset_indices.push_back(req.outputs[i].index);
       }
       if (!asset_indices.empty())
@@ -3160,7 +3334,7 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
           size_t raw_idx = 0;
           for (size_t i = 0; i < req.outputs.size(); ++i)
           {
-            if (!req.outputs[i].is_global_out && !req.outputs[i].key_set())
+            if (!req.outputs[i].is_global_out)
             {
               if (raw_idx < raw_ids.size() && raw_ids[raw_idx] != resolved_output_ids[i])
                 poisoned[i] = true;
@@ -3176,6 +3350,11 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
     }
 
     const uint8_t hf_version = m_hardfork->get_current_version();
+    const bool audit_window_policy = lineage_policy::consensus_enforcement &&
+        m_lineage_audit.closing_height() && m_lineage_audit.active(m_db->height());
+    if (audit_window_policy) m_lineage_audit.sync(*m_db, m_nettype);
+    const bool private_audit_policy_active = m_private_audit.active(m_db->height());
+    if (private_audit_policy_active) m_private_audit.sync(*m_db);
     for (size_t i = 0; i < data.size(); ++i)
     {
       const output_data_t& t = data[i];
@@ -3185,15 +3364,17 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
           return false;
         }
       }
-      crypto::public_key out_key = provided_keys[i] ? provided_keys[i].get() : t.pubkey;
       COMMAND_RPC_GET_OUTPUTS_BIN::outkey out;
-      out.key = out_key;
+      out.key = t.pubkey;
       out.mask = t.commitment;
       out.unlocked = !poisoned[i] && is_tx_spendtime_unlocked(t.unlock_time, hf_version);
+      if (out.unlocked && audit_window_policy && is_lineage_audit_asset(cryptonote::asset_type_from_id(t.asset_type)))
+        out.unlocked = m_lineage_audit.output_spendable(*m_db, m_nettype, resolved_output_ids[i], m_db->height());
+      if (out.unlocked && private_audit_policy_active)
+        out.unlocked = m_private_audit.output_spendable(*m_db, resolved_output_ids[i], m_db->height());
       out.height = t.height;
       out.txid = crypto::null_hash;
       out.output_id = resolved_output_ids[i];
-      out.key_provided = !!provided_keys[i];
       res.outs.push_back(out);
     }
 
@@ -3279,6 +3460,12 @@ bool Blockchain::get_output_distribution(uint64_t amount, std::string asset_type
 bool Blockchain::find_blockchain_supplement(const std::list<crypto::hash>& qblock_ids, uint64_t& starter_offset) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
+  if (qblock_ids.size() > MAX_BLOCKCHAIN_SUPPLEMENT_HASHES)
+  {
+    MWARNING("Rejecting chain supplement with " << qblock_ids.size()
+      << " hashes; maximum is " << MAX_BLOCKCHAIN_SUPPLEMENT_HASHES);
+    return false;
+  }
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
 
   // make sure the request includes at least the genesis block, otherwise
@@ -3624,6 +3811,8 @@ bool Blockchain::get_transactions(const t_ids_container& txs_ids, t_tx_container
 bool Blockchain::find_blockchain_supplement(const std::list<crypto::hash>& qblock_ids, std::vector<crypto::hash>& hashes, std::vector<uint64_t>* weights, uint64_t& start_height, uint64_t& current_height, bool clip_pruned) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
+  if (qblock_ids.size() > MAX_BLOCKCHAIN_SUPPLEMENT_HASHES)
+    return false;
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
 
   // if we can't find the split point, return false
@@ -3663,6 +3852,8 @@ bool Blockchain::find_blockchain_supplement(const std::list<crypto::hash>& qbloc
 bool Blockchain::find_blockchain_supplement(const std::list<crypto::hash>& qblock_ids, bool clip_pruned, NOTIFY_RESPONSE_CHAIN_ENTRY::request& resp) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
+  if (qblock_ids.size() > MAX_BLOCKCHAIN_SUPPLEMENT_HASHES)
+    return false;
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
 
   bool result = find_blockchain_supplement(qblock_ids, resp.m_block_ids, &resp.m_block_weights, resp.start_height, resp.total_height, clip_pruned);
@@ -3683,6 +3874,8 @@ bool Blockchain::find_blockchain_supplement(const std::list<crypto::hash>& qbloc
 bool Blockchain::find_blockchain_supplement(const uint64_t req_start_block, const std::list<crypto::hash>& qblock_ids, std::vector<std::pair<std::pair<cryptonote::blobdata, crypto::hash>, std::vector<std::pair<crypto::hash, cryptonote::blobdata> > > >& blocks, uint64_t& total_height, uint64_t& start_height, bool pruned, bool get_miner_tx_hash, size_t max_block_count, size_t max_tx_count) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
+  if (qblock_ids.size() > MAX_BLOCKCHAIN_SUPPLEMENT_HASHES)
+    return false;
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
 
   // if a specific start height has been requested
@@ -3953,6 +4146,343 @@ void Blockchain::on_new_tx_from_block(const cryptonote::transaction &tx)
 // This function overloads its sister function with
 // an extra value (hash of highest block that holds an output used as input)
 // as a return-by-reference.
+std::string Blockchain::clearance_queue_path(const crypto::hash& id) const
+{
+  const auto files = m_db->get_filenames();
+  CHECK_AND_ASSERT_THROW_MES(!files.empty(), "Clearance queue requires a persistent database");
+  return (boost::filesystem::path(files.front()).parent_path() / "audit-clearance-queue-v4" /
+      epee::string_tools::pod_to_hex(id)).string();
+}
+void Blockchain::load_clearance_queue()
+{
+  m_private_audit.sync(*m_db);
+  if (m_clearance_queue_loaded || m_db->is_read_only()) return;
+  m_clearance_queue_loaded = true;
+  const auto directory = boost::filesystem::path(clearance_queue_path(crypto::null_hash)).parent_path();
+  if (!boost::filesystem::exists(directory)) return;
+  size_t bytes = 0, files = 0;
+  for (const auto& entry : boost::filesystem::directory_iterator(directory)) {
+    if (++files > 4096) break;
+    crypto::hash id;
+    if (!epee::string_tools::hex_to_pod(entry.path().filename().string(), id) ||
+        !boost::filesystem::is_regular_file(entry.path()) || boost::filesystem::is_symlink(entry.path())) continue;
+    try {
+      auto data = read_audit_file(entry.path().string(), lineage_limits::max_bytes);
+      if (data.empty() || data.size() > lineage_limits::max_queue_bytes - bytes ||
+          crypto::cn_fast_hash(data.data(), data.size()) != id) continue;
+      bytes += data.size(); m_clearance_pending.emplace(id, std::move(data));
+    } catch (const std::exception&) {}
+  }
+}
+std::vector<std::string> Blockchain::pending_audit_clearances()
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (!m_private_audit.enrollment_open(m_db->height())) return {};
+  load_clearance_queue();
+  std::vector<std::string> result;
+  std::map<audit_clearance_registry::identity, uint64_t> highest;
+  for (const auto& pending : m_clearance_pending) {
+    audit_clearance_batch batch;
+    if (serialization::parse_binary(pending.second, batch)) for (const auto& c : batch.certificates) {
+      auto& revision = highest[{epee::string_tools::pod_to_hex(c.transaction), c.output_index, c.stake}];
+      revision = std::max(revision, c.revision);
+    }
+  }
+  std::set<audit_clearance_registry::identity> emitted;
+  // Cap work as well as returned bytes. Partially confirmed batches retain
+  // their unconfirmed certificates; per-certificate signatures permit this.
+  size_t work = 0;
+  for (auto item = m_clearance_pending.begin(); item != m_clearance_pending.end() && work < 1024;) {
+    audit_clearance_batch batch, remaining;
+    bool valid = serialization::parse_binary(item->second, batch);
+    if (valid) for (const auto& c : batch.certificates) {
+      ++work;
+      const audit_clearance_registry::identity identity{epee::string_tools::pod_to_hex(c.transaction), c.output_index, c.stake};
+      if (c.revision < highest[identity] || emitted.count(identity)) continue;
+      const auto* old = m_private_audit.find(c.transaction, c.output_index, c.stake);
+      if (m_private_audit.cleared(c.transaction, c.output_index, c.stake)) continue;
+      if (old && old->certificate.revision >= c.revision) continue;
+      audit_clearance_batch single; single.certificates.push_back(c);
+      std::string reason;
+      if (m_private_audit.validate_batch(*m_db, single, m_db->height(), reason)) {
+        remaining.certificates.push_back(c); emitted.insert(identity);
+      }
+    }
+    if (remaining.certificates.empty()) {
+      boost::system::error_code ec;
+      boost::filesystem::remove(clearance_queue_path(item->first), ec);
+      item = m_clearance_pending.erase(item);
+    } else {
+      result.push_back(t_serializable_object_to_blob(remaining)); ++item;
+    }
+  }
+  return result;
+}
+bool Blockchain::queue_audit_clearance(const std::string& data, crypto::hash& id, std::string& reason, bool& added)
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  added = false;
+  try {
+    CHECK_AND_ASSERT_THROW_MES(m_private_audit.active(m_db->height()), "Private audit is not active");
+    CHECK_AND_ASSERT_THROW_MES(!data.empty() && data.size() <= lineage_limits::max_bytes, "Invalid clearance batch size");
+    load_clearance_queue();
+    id = crypto::cn_fast_hash(data.data(), data.size());
+    if (m_clearance_pending.count(id)) return true;
+    audit_clearance_batch batch;
+    CHECK_AND_ASSERT_THROW_MES(serialization::parse_binary(data, batch) &&
+        t_serializable_object_to_blob(batch) == data, "Invalid clearance batch encoding");
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_clearance_budget_time >= std::chrono::seconds(1)) {
+      m_clearance_budget_time = now; m_clearance_budget = 0;
+    }
+    CHECK_AND_ASSERT_THROW_MES(batch.certificates.size() <= 1024 - m_clearance_budget, "Clearance verification busy; retry");
+    m_clearance_budget += batch.certificates.size();
+    if (!m_private_audit.validate_batch(*m_db, batch, m_db->height(), reason, true)) return false;
+    // Deduplicate by signed output identity/revision, not the enclosing batch
+    // hash. Reordering/repacking already-known signatures must not fill disk.
+    std::map<audit_clearance_registry::identity, uint64_t> pending_revisions;
+    std::map<audit_clearance_registry::identity, crypto::hash> pending_messages;
+    for (const auto& pending : m_clearance_pending) {
+      audit_clearance_batch known;
+      if (serialization::parse_binary(pending.second, known)) for (const auto& c : known.certificates) {
+        const audit_clearance_registry::identity identity{epee::string_tools::pod_to_hex(c.transaction), c.output_index, c.stake};
+        auto& revision = pending_revisions[identity];
+        if (c.revision >= revision) {
+          revision = c.revision; pending_messages[identity] = audit_clearance_message(c);
+        }
+      }
+    }
+    audit_clearance_batch novel;
+    for (const auto& c : batch.certificates) {
+      const audit_clearance_registry::identity identity{epee::string_tools::pod_to_hex(c.transaction), c.output_index, c.stake};
+      CHECK_AND_ASSERT_THROW_MES(pending_revisions[identity] != c.revision ||
+          pending_messages[identity] == audit_clearance_message(c), "Conflicting pending certificate revision");
+      const auto* old = m_private_audit.find(c.transaction, c.output_index, c.stake);
+      if (!m_private_audit.cleared(c.transaction, c.output_index, c.stake) &&
+          (!old || old->certificate.revision < c.revision) &&
+          pending_revisions[{epee::string_tools::pod_to_hex(c.transaction), c.output_index, c.stake}] < c.revision)
+        novel.certificates.push_back(c);
+    }
+    if (novel.certificates.empty()) return true;
+    std::sort(novel.certificates.begin(), novel.certificates.end(), [](const auto& a, const auto& b) {
+      return std::make_tuple(epee::string_tools::pod_to_hex(a.transaction), a.output_index, a.stake) <
+          std::make_tuple(epee::string_tools::pod_to_hex(b.transaction), b.output_index, b.stake);
+    });
+    const auto normalized = t_serializable_object_to_blob(novel);
+    id = crypto::cn_fast_hash(normalized.data(), normalized.size());
+    size_t bytes = 0;
+    for (const auto& pending : m_clearance_pending) bytes += pending.second.size();
+    CHECK_AND_ASSERT_THROW_MES(m_clearance_pending.size() < 4096 &&
+        normalized.size() <= lineage_limits::max_queue_bytes - bytes, "Clearance queue full; retry after confirmation");
+    const auto path = boost::filesystem::path(clearance_queue_path(id));
+    boost::filesystem::create_directories(path.parent_path());
+    if (!boost::filesystem::exists(path)) write_private_audit_file(path.string(), normalized);
+    m_clearance_pending.emplace(id, normalized); added = true;
+    invalidate_block_template_cache(); return true;
+  } catch (const std::exception& e) { reason = e.what(); return false; }
+}
+std::string Blockchain::lineage_queue_path(const crypto::hash& id) const
+{
+  const auto files = m_db->get_filenames();
+  CHECK_AND_ASSERT_THROW_MES(!files.empty(), "Audit queue requires a persistent database");
+  return (boost::filesystem::path(files.front()).parent_path() / "wallet-audit-queue-v2" /
+      epee::string_tools::pod_to_hex(id)).string();
+}
+void Blockchain::load_lineage_queue()
+{
+  if (!lineage_policy::public_enrollment) return;
+  if (!m_lineage_audit.active(m_db->height()) || m_db->is_read_only()) return;
+  m_lineage_audit.sync(*m_db, m_nettype);
+  const auto directory = boost::filesystem::path(lineage_queue_path(crypto::null_hash)).parent_path();
+  if (!m_lineage_queue_loaded && boost::filesystem::exists(directory)) {
+    size_t pending_bytes = 0;
+    for (const auto& entry : boost::filesystem::directory_iterator(directory)) {
+      if (m_lineage_pending_disclosures.size() >= 4096) break;
+      crypto::hash id;
+      if (!epee::string_tools::hex_to_pod(entry.path().filename().string(), id) ||
+          !boost::filesystem::is_regular_file(entry.path()) || boost::filesystem::file_size(entry.path()) > lineage_limits::max_bytes) continue;
+      if (m_lineage_audit.disclosure_height(id)) {
+        boost::filesystem::remove(entry.path());
+        continue;
+      }
+      if (boost::filesystem::file_size(entry.path()) > lineage_limits::max_queue_bytes - pending_bytes) continue;
+      std::ifstream input(entry.path().string(), std::ios::binary);
+      std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+      if (!data.empty() && crypto::cn_fast_hash(data.data(), data.size()) == id) {
+        pending_bytes += data.size();
+        m_lineage_pending_disclosures.push_back(std::move(data));
+      }
+    }
+  }
+  m_lineage_queue_loaded = true;
+  // Ordinary owner nodes may never request a mining template. Retire their
+  // confirmed batches during queue access too, so relay/retry cannot fill the
+  // queue permanently with evidence already mined by another node.
+  for (auto item = m_lineage_pending_disclosures.begin(); item != m_lineage_pending_disclosures.end();) {
+    const auto id = crypto::cn_fast_hash(item->data(), item->size());
+    if (!m_lineage_audit.disclosure_height(id)) { ++item; continue; }
+    boost::system::error_code remove_error;
+    boost::filesystem::remove(lineage_queue_path(id), remove_error);
+    item = m_lineage_pending_disclosures.erase(item);
+  }
+}
+bool Blockchain::queue_lineage_disclosure(const std::string& data, crypto::hash& id, std::string& reason)
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (!lineage_policy::public_enrollment) {
+    reason = "Public wallet audit proofs are disabled: lineage is review-only and wallet evidence must remain private";
+    return false;
+  }
+  if (!m_lineage_audit.enrollment_open(m_db->height())) {
+    reason = "Audit enrollment is not open";
+    return false;
+  }
+  if (data.empty() || data.size() > lineage_limits::max_bytes) { reason = "Invalid audit disclosure size"; return false; }
+  try {
+    load_lineage_queue();
+    m_lineage_audit.sync(*m_db, m_nettype);
+    id = crypto::cn_fast_hash(data.data(), data.size());
+    if (m_lineage_audit.disclosure_height(id)) return true;
+    for (const auto& pending : m_lineage_pending_disclosures) if (pending == data) return true;
+    size_t pending_bytes = 0;
+    for (const auto& pending : m_lineage_pending_disclosures) pending_bytes += pending.size();
+    if (m_lineage_pending_disclosures.size() >= 4096 || data.size() > lineage_limits::max_queue_bytes - pending_bytes) {
+      reason = "Audit queue full; wallet will retry"; return false;
+    }
+    tx_extra_field field = tx_extra_lineage_audit{data};
+    const auto extra = t_serializable_object_to_blob(field);
+    block candidate;
+    candidate.miner_tx.extra.assign(extra.begin(), extra.end());
+    if (!m_lineage_audit.validate_disclosure(*m_db, m_nettype, candidate, reason)) return false;
+    const boost::filesystem::path destination(lineage_queue_path(id));
+    boost::filesystem::create_directories(destination.parent_path());
+    const std::string temporary = destination.string() + ".tmp";
+    {
+      std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+      output.write(data.data(), data.size());
+      output.close();
+      if (!output) { reason = "Cannot persist audit queue"; return false; }
+    }
+    boost::filesystem::rename(temporary, destination);
+    m_lineage_pending_disclosures.push_back(data);
+    invalidate_block_template_cache();
+    return true;
+  } catch (const std::exception& error) { reason = error.what(); return false; }
+}
+std::vector<std::string> Blockchain::pending_lineage_disclosures()
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (!lineage_policy::public_enrollment) return {};
+  if (!m_lineage_audit.enrollment_open(m_db->height())) return {};
+  load_lineage_queue();
+  return {m_lineage_pending_disclosures.begin(), m_lineage_pending_disclosures.end()};
+}
+std::vector<uint64_t> Blockchain::lineage_disclosure_heights(const std::vector<crypto::hash>& ids) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (!lineage_policy::public_enrollment) return std::vector<uint64_t>(ids.size(), 0);
+  m_lineage_audit.sync(*m_db, m_nettype);
+  std::vector<uint64_t> result;
+  for (const auto& id : ids) result.push_back(m_lineage_audit.disclosure_height(id));
+  return result;
+}
+bool Blockchain::check_lineage_spend(const transaction& tx, std::string& reason) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (!m_private_audit.check_spend(*m_db, tx, reason)) return false;
+  return m_lineage_audit.check_spend(*m_db, m_nettype, tx, reason);
+}
+bool Blockchain::check_lineage_disclosure(const block& candidate, std::string& reason) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (!m_private_audit.active(m_db->height()) &&
+      !(lineage_policy::public_enrollment && m_lineage_audit.active(m_db->height()))) return true;
+  try {
+    if (!m_private_audit.validate_block(*m_db, candidate, reason)) return false;
+    if (!lineage_policy::public_enrollment) {
+      std::vector<tx_extra_field> fields;
+      if (!parse_tx_extra(candidate.miner_tx.extra, fields)) {
+        reason = "Malformed miner extra";
+        return false;
+      }
+      for (const auto& field : fields)
+        if (boost::get<tx_extra_lineage_audit>(&field)) {
+          reason = "Public wallet audit proofs are disabled; use private human review";
+          return false;
+        }
+      return true;
+    }
+    m_lineage_audit.sync(*m_db, m_nettype);
+    return m_lineage_audit.validate_disclosure(*m_db, m_nettype, candidate, reason);
+  } catch (const std::exception& error) { reason = error.what(); return false; }
+}
+std::vector<lineage_audit::status> Blockchain::lineage_status(const std::vector<crypto::key_image>& images) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  m_lineage_audit.sync(*m_db, m_nettype);
+  std::vector<lineage_audit::status> result;
+  for (const auto& image : images) result.push_back(m_lineage_audit.get_status(image, m_db->height()));
+  return result;
+}
+std::vector<std::pair<uint64_t, uint64_t>> Blockchain::lineage_outputs(uint64_t from_index, size_t limit, bool& more,
+    const std::string& asset) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  m_lineage_audit.sync(*m_db, m_nettype);
+  const auto& outputs = m_lineage_audit.eligible_outputs(*m_db, m_nettype, asset);
+  auto first = std::lower_bound(outputs.begin(), outputs.end(), from_index,
+      [](const auto& output, uint64_t index) { return output.first < index; });
+  const auto end = first + std::min<size_t>(limit, outputs.end() - first);
+  more = end != outputs.end();
+  return {first, end};
+}
+
+std::vector<audit_clearance_registry::eligible_output> Blockchain::private_audit_outputs(
+    const std::string& asset, uint64_t from, size_t limit, bool& more) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  m_private_audit.sync(*m_db);
+  return m_private_audit.eligible_outputs(*m_db, asset, from, limit, more);
+}
+
+bool Blockchain::check_lineage_tx_sanity(const transaction& tx) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  const bool private_active = m_private_audit.active(m_db->height());
+  if (!lineage_policy::consensus_enforcement && !private_active) return true;
+  if (!is_lineage_audit_asset(tx.source_asset_type)) return false;
+  std::vector<std::pair<uint64_t, uint64_t>> outputs;
+  if (private_active) {
+    m_private_audit.sync(*m_db);
+    uint64_t cursor = 0; bool more = true;
+    while (more) {
+      const auto page = m_private_audit.eligible_outputs(*m_db, tx.source_asset_type, cursor, 1000, more);
+      for (const auto& out : page) outputs.emplace_back(out.asset_index, out.height);
+      if (more) {
+        if (page.empty() || page.back().asset_index == UINT64_MAX) return false;
+        cursor = page.back().asset_index + 1;
+      }
+    }
+  } else {
+    m_lineage_audit.sync(*m_db, m_nettype);
+    outputs = m_lineage_audit.eligible_outputs(*m_db, m_nettype, tx.source_asset_type);
+  }
+  std::set<uint64_t> ranks;
+  size_t count = 0;
+  for (const auto& input : tx.vin) {
+    const auto* key = boost::get<txin_to_key>(&input);
+    if (!key || key->asset_type != tx.source_asset_type || key->key_offsets.empty()) return false;
+    for (uint64_t index : relative_output_offsets_to_absolute(key->key_offsets)) {
+      const auto it = std::lower_bound(outputs.begin(), outputs.end(), index,
+          [](const auto& output, uint64_t value) { return output.first < value; });
+      if (it == outputs.end() || it->first != index) return false;
+      ranks.insert(it - outputs.begin()); ++count;
+    }
+  }
+  // Frozen historical outputs are outside the available decoy population.
+  return tx_sanity_check(ranks, count, outputs.size());
+}
+
 bool Blockchain::check_tx_inputs(transaction& tx, uint64_t& max_used_block_height, crypto::hash& max_used_block_id, tx_verification_context &tvc, bool kept_by_block) const
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
@@ -3960,7 +4490,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, uint64_t& max_used_block_heigh
 
 #if defined(PER_BLOCK_CHECKPOINT)
   // check if we're doing per-block checkpointing
-  if (m_db->height() < m_blocks_hash_check.size() && kept_by_block)
+  if (m_db->height() < m_blocks_hash_check.size() && kept_by_block && !m_private_audit.active(m_db->height()))
   {
     max_used_block_id = null_hash;
     max_used_block_height = 0;
@@ -3974,7 +4504,7 @@ bool Blockchain::check_tx_inputs(transaction& tx, uint64_t& max_used_block_heigh
   if(m_show_time_stats)
   {
     size_t ring_size = !tx.vin.empty() && tx.vin[0].type() == typeid(txin_to_key) ? boost::get<txin_to_key>(tx.vin[0]).key_offsets.size() : 0;
-    MINFO("HASH: " <<  get_transaction_hash(tx) << " I/M/O: " << tx.vin.size() << "/" << ring_size << "/" << tx.vout.size() << " H: " << max_used_block_height << " ms: " << a + m_fake_scan_time << " B: " << get_object_blobsize(tx) << " W: " << get_transaction_weight(tx));
+    MINFO("HASH: " <<  get_transaction_hash(tx) << " I/M/O: " << tx.vin.size() << "/" << ring_size << "/" << tx.vout.size() << " H: " << max_used_block_height << " ms: " << a << " B: " << get_object_blobsize(tx) << " W: " << get_transaction_weight(tx));
   }
   if (!res)
     return false;
@@ -3988,8 +4518,19 @@ bool Blockchain::check_tx_outputs(const transaction& tx, tx_verification_context
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  if (tx.type == transaction_type::STAKE && m_private_audit.enrollment_open(m_db->height())) {
+    tvc.m_invalid_output = true;
+    return false;
+  }
 
   const uint8_t hf_version = m_hardfork->get_current_version();
+  if (m_private_audit.active(m_db->height())) {
+    std::vector<tx_extra_field> fields;
+    if (!parse_tx_extra(tx.extra, fields)) { tvc.m_invalid_output = true; return false; }
+    for (const auto& field : fields) if (boost::get<tx_extra_audit_clearance>(&field)) {
+      tvc.m_invalid_output = true; return false;
+    }
+  }
 
   /*
   // from hard fork 2, we forbid dust and compound outputs
@@ -4585,6 +5126,12 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
 {
   PERF_TIMER(check_tx_inputs);
   LOG_PRINT_L3("Blockchain::" << __func__);
+  std::string lineage_reason;
+  if (!check_lineage_spend(tx, lineage_reason)) {
+    MERROR_VER(lineage_reason);
+    tvc.m_invalid_input = true;
+    return false;
+  }
   size_t sig_index = 0;
   if(pmax_used_block_height)
     *pmax_used_block_height = 0;
@@ -4702,6 +5249,12 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
         if (last_key_image && memcmp(&in_to_key.k_image, last_key_image, sizeof(*last_key_image)) >= 0)
         {
           MERROR_VER("transaction has unsorted inputs");
+          MWARNING("check_tx_inputs unsorted_inputs tx=" << get_transaction_hash(tx)
+            << " type=" << static_cast<int>(tx.type)
+            << " source_asset='" << tx.source_asset_type
+            << "' dest_asset='" << tx.destination_asset_type
+            << "' vin_index=" << n
+            << " ki=" << epee::string_tools::pod_to_hex(in_to_key.k_image));
           tvc.m_verifivation_failed = true;
           assert(false);
           return false;
@@ -4726,20 +5279,58 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
   {
     // make sure output being spent is of type txin_to_key, rather than
     // e.g. txin_gen, which is only used for miner transactions
-    if (txin.type() != typeid(txin_to_key)) { MERROR("wrong type id in tx input at Blockchain::check_tx_inputs"); return false; }
+    if (txin.type() != typeid(txin_to_key)) {
+      MWARNING("check_tx_inputs reject reason=wrong_input_type tx=" << get_transaction_hash(tx)
+        << " type=" << static_cast<int>(tx.type)
+        << " source_asset='" << tx.source_asset_type
+        << "' dest_asset='" << tx.destination_asset_type
+        << " vin_type='" << txin.type().name() << "'");
+      MERROR("wrong type id in tx input at Blockchain::check_tx_inputs");
+      return false;
+    }
     const txin_to_key& in_to_key = boost::get<txin_to_key>(txin);
 
     // Make sure the user isn't trying to spend BURNt coins
-    if (in_to_key.asset_type == "BURN") { MERROR("trying to spend BURNt coins"); return false; }
+    if (in_to_key.asset_type == "BURN") {
+      MWARNING("check_tx_inputs reject reason=burn_input tx=" << get_transaction_hash(tx)
+        << " type=" << static_cast<int>(tx.type)
+        << " source_asset='" << tx.source_asset_type
+        << "' dest_asset='" << tx.destination_asset_type
+        << " ki=" << epee::string_tools::pod_to_hex(in_to_key.k_image));
+      MERROR("trying to spend BURNt coins");
+      return false;
+    }
 
     // Make sure only a single asset_type is being spent, and that is the one set on the TX
-    if (in_to_key.asset_type != tx.source_asset_type) { MERROR("trying to spend " << in_to_key.asset_type << " coins in a TX with " << tx.source_asset_type << " source asset type"); return false; }
+    if (in_to_key.asset_type != tx.source_asset_type) {
+      MWARNING("check_tx_inputs reject reason=asset_mismatch tx=" << get_transaction_hash(tx)
+        << " type=" << static_cast<int>(tx.type)
+        << " source_asset='" << tx.source_asset_type
+        << "' in_asset='" << in_to_key.asset_type
+        << "' dest_asset='" << tx.destination_asset_type
+        << " ki=" << epee::string_tools::pod_to_hex(in_to_key.k_image));
+      MERROR("trying to spend " << in_to_key.asset_type << " coins in a TX with " << tx.source_asset_type << " source asset type");
+      return false;
+    }
 
     // make sure tx output has key offset(s) (is signed to be used)
-    if (!in_to_key.key_offsets.size()) { MERROR("empty in_to_key.key_offsets in transaction with id " << get_transaction_hash(tx)); return false; }
+    if (!in_to_key.key_offsets.size()) {
+      MWARNING("check_tx_inputs reject reason=empty_key_offsets tx=" << get_transaction_hash(tx)
+        << " type=" << static_cast<int>(tx.type)
+        << " source_asset='" << tx.source_asset_type
+        << "' dest_asset='" << tx.destination_asset_type
+        << " ki=" << epee::string_tools::pod_to_hex(in_to_key.k_image));
+      MERROR("empty in_to_key.key_offsets in transaction with id " << get_transaction_hash(tx));
+      return false;
+    }
 
     if(have_tx_keyimg_as_spent(in_to_key.k_image))
     {
+      MWARNING("check_tx_inputs reject reason=key_image_spent tx=" << get_transaction_hash(tx)
+        << " type=" << static_cast<int>(tx.type)
+        << " source_asset='" << tx.source_asset_type
+        << "' dest_asset='" << tx.destination_asset_type
+        << " ki=" << epee::string_tools::pod_to_hex(in_to_key.k_image));
       MERROR_VER("Key image already spent in blockchain: " << epee::string_tools::pod_to_hex(in_to_key.k_image));
       tvc.m_double_spend = true;
       return false;
@@ -4748,7 +5339,16 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
     if (tx.version == 1)
     {
       // basically, make sure number of inputs == number of signatures
-      if (sig_index >= tx.signatures.size()) { MERROR("wrong transaction: not signature entry for input with index= " << sig_index); return false; }
+      if (sig_index >= tx.signatures.size()) {
+        MWARNING("check_tx_inputs reject reason=missing_signature_entry tx=" << get_transaction_hash(tx)
+          << " type=" << static_cast<int>(tx.type)
+          << " source_asset='" << tx.source_asset_type
+          << "' dest_asset='" << tx.destination_asset_type
+          << " sig_index=" << sig_index
+          << " signatures_size=" << tx.signatures.size());
+        MERROR("wrong transaction: not signature entry for input with index= " << sig_index);
+        return false;
+      }
     }
 
     // make sure that output being spent matches up correctly with the
@@ -4756,6 +5356,16 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
     if (!check_tx_input(tx.version, in_to_key, tx_prefix_hash, tx.version == 1 ? tx.signatures[sig_index] : std::vector<crypto::signature>(), tx.rct_signatures, pubkeys[sig_index], pmax_used_block_height, hf_version))
     {
       MERROR_VER("Failed to check ring signature for tx " << get_transaction_hash(tx) << "  vin key with k_image: " << in_to_key.k_image << "  sig_index: " << sig_index);
+      MWARNING("check_tx_input_failed tx=" << get_transaction_hash(tx)
+        << " type=" << static_cast<int>(tx.type)
+        << " source_asset='" << tx.source_asset_type
+        << "' dest_asset='" << tx.destination_asset_type
+        << "' vin_index=" << sig_index
+        << " in_asset='" << in_to_key.asset_type
+        << "' key_offsets=" << in_to_key.key_offsets.size()
+        << " first_offset=" << (in_to_key.key_offsets.empty() ? 0 : in_to_key.key_offsets.front())
+        << " last_offset=" << (in_to_key.key_offsets.empty() ? 0 : in_to_key.key_offsets.back())
+        << " ki=" << epee::string_tools::pod_to_hex(in_to_key.k_image));
       if (pmax_used_block_height) // a default value of NULL is used when called from Blockchain::handle_block_to_main_chain()
       {
         MERROR_VER("  *pmax_used_block_height: " << *pmax_used_block_height);
@@ -4832,6 +5442,114 @@ bool Blockchain::check_tx_inputs(transaction& tx, tx_verification_context &tvc, 
     // obviously, the original and simple rct APIs use a mixRing that's indexes
     // in opposite orders, because it'd be too simple otherwise...
     const rct::rctSig &rv = tx.rct_signatures;
+
+    if (audit_trace_enabled())
+    {
+      const crypto::hash tx_hash = get_transaction_hash(tx);
+      const uint64_t audit_height = m_db->height();
+      for (size_t input_index = 0; input_index < tx.vin.size(); ++input_index)
+      {
+        const txin_to_key &input = boost::get<txin_to_key>(tx.vin[input_index]);
+        const std::vector<uint64_t> absolute_offsets =
+            relative_output_offsets_to_absolute(input.key_offsets);
+        std::vector<uint64_t> output_ids;
+        try
+        {
+          m_db->get_output_ids_by_asset_index(input.asset_type, absolute_offsets, output_ids);
+        }
+        catch (const std::exception &e)
+        {
+          std::cout << "AUDIT_CRYPTO_FINDING height=" << audit_height
+                    << " tx=" << tx_hash
+                    << " input=" << input_index
+                    << " component=ring_index_resolution"
+                    << " asset=" << input.asset_type
+                    << " error=" << std::quoted(e.what())
+                    << " status=FAIL" << std::endl;
+        }
+
+        if (!crypto::check_key(rct::rct2pk(rct::ki2rct(input.k_image))))
+        {
+          std::cout << "AUDIT_CRYPTO_FINDING height=" << audit_height
+                    << " tx=" << tx_hash
+                    << " input=" << input_index
+                    << " component=key_image"
+                    << " asset=" << input.asset_type
+                    << " point=" << input.k_image
+                    << " status=INVALID_CURVE_POINT" << std::endl;
+        }
+
+        for (size_t member_index = 0; member_index < pubkeys[input_index].size(); ++member_index)
+        {
+          const rct::ctkey &member = pubkeys[input_index][member_index];
+          const bool destination_valid = crypto::check_key(rct::rct2pk(member.dest));
+          const bool commitment_valid = crypto::check_key(rct::rct2pk(member.mask));
+          if (destination_valid && commitment_valid)
+            continue;
+
+          std::string source_tx = "UNAVAILABLE";
+          uint64_t source_output = 0;
+          uint64_t source_height = 0;
+          const uint64_t asset_index =
+              member_index < absolute_offsets.size() ? absolute_offsets[member_index] : 0;
+          const uint64_t output_id =
+              member_index < output_ids.size() ? output_ids[member_index] : 0;
+          try
+          {
+            const tx_out_index source = m_db->get_output_tx_and_index_from_global(output_id);
+            source_tx = epee::string_tools::pod_to_hex(source.first);
+            source_output = source.second;
+            source_height = m_db->get_tx_block_height(source.first);
+          }
+          catch (const std::exception &)
+          {
+          }
+
+          std::cout << "AUDIT_CRYPTO_FINDING height=" << audit_height
+                    << " tx=" << tx_hash
+                    << " input=" << input_index
+                    << " ring_member=" << member_index
+                    << " asset=" << input.asset_type
+                    << " asset_index=" << asset_index
+                    << " output_id=" << output_id
+                    << " source_tx=" << source_tx
+                    << " source_output=" << source_output
+                    << " source_height=" << source_height
+                    << " destination_point=" << member.dest
+                    << " destination_valid=" << (destination_valid ? "yes" : "no")
+                    << " commitment_point=" << member.mask
+                    << " commitment_valid=" << (commitment_valid ? "yes" : "no")
+                    << " status=INVALID_CURVE_POINT" << std::endl;
+        }
+      }
+
+      for (size_t signature_index = 0; signature_index < rv.p.TCLSAGs.size(); ++signature_index)
+      {
+        const rct::tclsag &signature = rv.p.TCLSAGs[signature_index];
+        if (!crypto::check_key(rct::rct2pk(signature.D)))
+        {
+          std::cout << "AUDIT_CRYPTO_FINDING height=" << audit_height
+                    << " tx=" << tx_hash
+                    << " input=" << signature_index
+                    << " component=tclsag_commitment_key_image"
+                    << " point=" << signature.D
+                    << " status=INVALID_CURVE_POINT" << std::endl;
+        }
+      }
+      for (size_t signature_index = 0; signature_index < rv.p.CLSAGs.size(); ++signature_index)
+      {
+        const rct::clsag &signature = rv.p.CLSAGs[signature_index];
+        if (!crypto::check_key(rct::rct2pk(signature.D)))
+        {
+          std::cout << "AUDIT_CRYPTO_FINDING height=" << audit_height
+                    << " tx=" << tx_hash
+                    << " input=" << signature_index
+                    << " component=clsag_commitment_key_image"
+                    << " point=" << signature.D
+                    << " status=INVALID_CURVE_POINT" << std::endl;
+        }
+      }
+    }
 
     // Check that after full proofs are enabled, the RCT version is set to enforce full proofs
     if (hf_version >= HF_VERSION_CARROT) {
@@ -5198,12 +5916,23 @@ bool Blockchain::check_tx_input(size_t tx_version, const txin_to_key& txin, cons
   if (!scan_outputkeys_for_indexes(tx_version, txin, vi, tx_prefix_hash, pmax_related_block_height))
   {
     MERROR_VER("Failed to get output keys for tx with amount = " << print_money(txin.amount) << " and count indexes " << txin.key_offsets.size());
+    MWARNING("scan_outputkeys_for_indexes_failed"
+      << " txin_asset='" << txin.asset_type
+      << "' key_offsets=" << txin.key_offsets.size()
+      << " first_offset=" << (txin.key_offsets.empty() ? 0 : txin.key_offsets.front())
+      << " last_offset=" << (txin.key_offsets.empty() ? 0 : txin.key_offsets.back())
+      << " ki=" << epee::string_tools::pod_to_hex(txin.k_image));
     return false;
   }
 
   if(txin.key_offsets.size() != output_keys.size())
   {
     MERROR_VER("Output keys for tx with amount = " << txin.amount << " and count indexes " << txin.key_offsets.size() << " returned wrong keys count " << output_keys.size());
+    MWARNING("output_keys_size_mismatch"
+      << " txin_asset='" << txin.asset_type
+      << "' key_offsets=" << txin.key_offsets.size()
+      << " output_keys=" << output_keys.size()
+      << " ki=" << epee::string_tools::pod_to_hex(txin.k_image));
     return false;
   }
   if (tx_version == 1) {
@@ -5373,13 +6102,68 @@ bool Blockchain::calculate_yield_payouts(const uint64_t start_height, std::vecto
     return false;
   }
 
+  // A late disclosure can authorize a payout after the rolling yield cache has
+  // expired. Reconstruct the original fixed earning window from canonical YBI;
+  // waiting for audit never earns additional yield.
+  std::map<uint64_t, yield_block_info> historical;
+  const auto* cache = &m_yield_block_info_cache;
+  const uint64_t lock = get_config(m_nettype).STAKE_LOCK_PERIOD;
+  if (!cache->count(start_height + 1) || !cache->count(start_height + lock)) {
+    for (uint64_t h = start_height + 1; h <= start_height + lock; ++h) {
+      yield_block_info value;
+      if (m_db->get_yield_block_info(h, value)) return false;
+      historical.emplace(h, value);
+    }
+    cache = &historical;
+  }
   return calculate_yield_payouts_from_entries(
       "calculate_yield_payouts(carrot)",
       m_nettype,
       start_height,
       yield_entries,
-      m_yield_block_info_cache,
+      *cache,
       yield_container);
+}
+//------------------------------------------------------------------
+bool Blockchain::calculate_lineage_yield_payouts(const uint64_t height,
+    std::vector<std::pair<yield_tx_info_carrot, uint64_t>>& payouts)
+{
+  payouts.clear();
+  try {
+    m_lineage_audit.sync_until(*m_db, m_nettype, height);
+    const auto due = m_lineage_audit.stake_payouts(height);
+    const std::unordered_set<crypto::hash> authorized(due.begin(), due.end());
+    std::set<uint64_t> origins;
+    for (const auto& id : due) origins.insert(m_db->get_tx_block_height(id));
+    // Ascending origin height, then canonical DB stake order within a block.
+    // For timely good stakes this preserves the historical payout ordering.
+    for (uint64_t origin : origins) {
+      std::vector<std::pair<yield_tx_info_carrot, uint64_t>> entries;
+      if (!calculate_yield_payouts(origin, entries)) return false;
+      for (const auto& entry : entries)
+        if (authorized.count(entry.first.tx_hash)) payouts.push_back(entry);
+    }
+    CHECK_AND_ASSERT_MES(payouts.size() == due.size(), false,
+        "Missing canonical stake metadata for audited payout");
+    // Stakes made after activation already spent eligible funds. They mature
+    // normally and must not depend on enrollment after the deadline.
+    const uint64_t closing = m_lineage_audit.closing_height();
+    const uint64_t term = get_config(m_nettype).STAKE_LOCK_PERIOD + 1;
+    if (closing && height >= term && height - term >= m_lineage_audit.activation()) {
+      const uint64_t origin = height - term;
+      yield_block_info info;
+      CHECK_AND_ASSERT_MES(get_ybi_entry(origin, info), false, "Missing post-audit stake block");
+      if (info.locked_coins_this_block) {
+        std::vector<std::pair<yield_tx_info_carrot, uint64_t>> entries;
+        if (!calculate_yield_payouts(origin, entries)) return false;
+        payouts.insert(payouts.end(), entries.begin(), entries.end());
+      }
+    }
+    return true;
+  } catch (const std::exception& error) {
+    MERROR("Unable to authorize audited stake payouts: " << error.what());
+    return false;
+  }
 }
 //------------------------------------------------------------------
 //------------------------------------------------------------------
@@ -5642,6 +6426,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
   uint64_t blockchain_height;
   const crypto::hash top_hash = get_tail_id(blockchain_height);
   ++blockchain_height; // block height to chain height
+  audit_block_step(blockchain_height, "main_chain_consensus_validation", "RUNNING");
   if(bl.prev_id != top_hash)
   {
     MERROR_VER("Block with id: " << id << std::endl << "has wrong prev_id: " << bl.prev_id << std::endl << "expected: " << top_hash);
@@ -5649,6 +6434,7 @@ bool Blockchain::handle_block_to_main_chain(const block& bl, const crypto::hash&
 leave:
     return false;
   }
+  audit_block_step(blockchain_height, "previous_block_link");
 
   // warn users if they're running an old version
   if (!seen_future_version && bl.major_version > m_hardfork->get_ideal_version())
@@ -5670,6 +6456,7 @@ leave:
     bvc.m_verifivation_failed = true;
     goto leave;
   }
+  audit_block_step(blockchain_height, "hard_fork_version");
 
   TIME_MEASURE_FINISH(t1);
   TIME_MEASURE_START(t2);
@@ -5682,6 +6469,7 @@ leave:
     bvc.m_verifivation_failed = true;
     goto leave;
   }
+  audit_block_step(blockchain_height, "timestamp_median_rule");
 
   TIME_MEASURE_FINISH(t2);
   //check proof of work
@@ -5692,8 +6480,13 @@ leave:
   // so we need to check the return type.
   // FIXME: get_difficulty_for_next_block can also assert, look into
   // changing this to throwing exceptions instead so we can clean up.
+  audit_block_step(blockchain_height, "pow_difficulty_calculation", "RUNNING");
   difficulty_type current_diffic = get_difficulty_for_next_block();
   CHECK_AND_ASSERT_MES(current_diffic, false, "!!!!!!!!! difficulty overhead !!!!!!!!!");
+  if (audit_trace_enabled())
+    std::cout << "AUDIT_POW height=" << blockchain_height
+              << " stage=difficulty_calculated expected_difficulty=" << current_diffic
+              << " status=PASS" << std::endl;
 
   TIME_MEASURE_FINISH(target_calculating_time);
 
@@ -5735,6 +6528,11 @@ leave:
 #endif
   if (!fast_check)
   {
+    if (audit_trace_enabled())
+      std::cout << "AUDIT_POW height=" << blockchain_height
+                << " stage=longhash_calculation block_hash=" << id
+                << " block_major_version=" << static_cast<unsigned>(bl.major_version)
+                << " mode=full status=RUNNING" << std::endl;
     auto it = m_blocks_longhash_table.find(id);
     if (it != m_blocks_longhash_table.end())
     {
@@ -5744,15 +6542,38 @@ leave:
     else
       proof_of_work = get_block_longhash(this, bl, blockchain_height, 0);
 
+    if (audit_trace_enabled())
+      std::cout << "AUDIT_POW height=" << blockchain_height
+                << " stage=longhash_calculated pow_hash=" << proof_of_work
+                << " expected_difficulty=" << current_diffic
+                << " status=PASS" << std::endl;
+
     // validate proof_of_work versus difficulty target
     if(!check_hash(proof_of_work, current_diffic))
     {
+      if (audit_trace_enabled())
+        std::cout << "AUDIT_POW height=" << blockchain_height
+                  << " stage=target_comparison pow_hash=" << proof_of_work
+                  << " expected_difficulty=" << current_diffic
+                  << " status=FAIL" << std::endl;
       MERROR_VER("Block with id: " << id << std::endl << "does not have enough proof of work: " << proof_of_work << " at height " << blockchain_height << ", unexpected difficulty: " << current_diffic);
       bvc.m_verifivation_failed = true;
       bvc.m_bad_pow = true;
       goto leave;
     }
+    if (audit_trace_enabled())
+      std::cout << "AUDIT_POW height=" << blockchain_height
+                << " stage=target_comparison pow_hash=" << proof_of_work
+                << " expected_difficulty=" << current_diffic
+                << " status=PASS" << std::endl;
   }
+  else if (audit_trace_enabled())
+  {
+    std::cout << "AUDIT_POW height=" << blockchain_height
+              << " stage=target_comparison mode=compiled_fast_check status=SKIPPED_FULL_POW"
+              << std::endl;
+  }
+  audit_block_step(blockchain_height, "difficulty_and_proof_of_work");
 
   // If we're at a checkpoint, ensure that our hardcoded checkpoint hash
   // is correct.
@@ -5765,6 +6586,7 @@ leave:
       goto leave;
     }
   }
+  audit_block_step(blockchain_height, "checkpoint");
 
   TIME_MEASURE_FINISH(longhash_calculating_time);
   if (precomputed)
@@ -5781,6 +6603,7 @@ leave:
     bvc.m_verifivation_failed = true;
     goto leave;
   }
+  audit_block_step(blockchain_height, "miner_transaction_prevalidation");
 
   // sanity check basic protocol tx properties;
   if(!prevalidate_protocol_transaction(bl, blockchain_height, hf_version))
@@ -5788,6 +6611,16 @@ leave:
     MERROR_VER("Block with id: " << id << " failed to pass protocol prevalidation");
     bvc.m_verifivation_failed = true;
     goto leave;
+  }
+  audit_block_step(blockchain_height, "protocol_transaction_prevalidation");
+
+  {
+    std::string reason;
+    if (!check_lineage_disclosure(bl, reason)) {
+      MERROR_VER("Invalid lineage audit disclosure: " << reason);
+      bvc.m_verifivation_failed = true;
+      return false;
+    }
   }
 
   size_t coinbase_weight = get_transaction_weight(bl.miner_tx);
@@ -5851,6 +6684,40 @@ leave:
     // taken from the tx_pool back to it if the block fails verification.
     txs.push_back(std::make_pair(std::move(tx_tmp), std::move(txblob)));
     transaction &tx = txs.back().first;
+    size_t key_image_inputs = 0, ring_members = 0;
+    size_t min_ring_size = std::numeric_limits<size_t>::max(), max_ring_size = 0;
+    for (const auto &input : tx.vin)
+    {
+      if (input.type() != typeid(txin_to_key))
+        continue;
+      const auto &to_key = boost::get<txin_to_key>(input);
+      ++key_image_inputs;
+      ring_members += to_key.key_offsets.size();
+      min_ring_size = std::min(min_ring_size, to_key.key_offsets.size());
+      max_ring_size = std::max(max_ring_size, to_key.key_offsets.size());
+    }
+    if (key_image_inputs == 0)
+      min_ring_size = 0;
+    if (audit_trace_enabled())
+      std::cout << "AUDIT_TX height=" << blockchain_height << " tx=" << tx_id
+                << " step=summary"
+                << " type=" << audit_tx_type_name(tx.type)
+                << " type_id=" << static_cast<unsigned>(tx.type)
+                << " version=" << static_cast<unsigned>(tx.version)
+                << " unlock_time=" << tx.unlock_time
+                << " inputs=" << tx.vin.size()
+                << " outputs=" << tx.vout.size()
+                << " key_image_inputs=" << key_image_inputs
+                << " ring_members=" << ring_members
+                << " min_ring_size=" << min_ring_size
+                << " max_ring_size=" << max_ring_size
+                << " rct_name=" << audit_rct_type_name(tx.rct_signatures.type)
+                << " rct_type=" << static_cast<unsigned>(tx.rct_signatures.type)
+                << " weight=" << tx_weight
+                << " fee=" << fee
+                << " pruned=" << (pruned ? "yes" : "no")
+                << " hf_version=" << static_cast<unsigned>(hf_version)
+                << " status=INFO" << std::endl;
     TIME_MEASURE_START(dd);
 
     // FIXME: the storage should not be responsible for validation.
@@ -5894,6 +6761,9 @@ leave:
         return_tx_to_pool(txs);
         goto leave;
       }
+      audit_tx_step(blockchain_height, tx_id, "transaction_type_consensus_rules",
+                    std::string(" type=") + audit_tx_type_name(tx.type) +
+                    " mode=block hf_version=" + std::to_string(hf_version));
     }
 
     // Enforce minimum fee at consensus level (pool check can be bypassed via kept_by_block)
@@ -5906,6 +6776,20 @@ leave:
       return_tx_to_pool(txs);
       goto leave;
     }
+    audit_tx_step(blockchain_height, tx_id, "minimum_fee",
+                  " fee=" + std::to_string(fee) + " weight=" + std::to_string(tx_weight));
+
+    // Never bypass the quarantine on checkpoint, cached-input or kept-by-block
+    // paths. This is in addition to ordinary input and maturity validation.
+    {
+      std::string reason;
+      if (!check_lineage_spend(tx, reason)) {
+        MERROR_VER(reason);
+        bvc.m_verifivation_failed = true;
+        return_tx_to_pool(txs);
+        goto leave;
+      }
+    }
 
 #if defined(PER_BLOCK_CHECKPOINT)
     if (!fast_check)
@@ -5915,6 +6799,16 @@ leave:
       tx_verification_context tvc;
       if(!check_tx_inputs(tx, tvc))
       {
+        if (audit_trace_enabled())
+          std::cout << "AUDIT_TX height=" << blockchain_height
+                    << " tx=" << tx_id
+                    << " step=inputs_ring_signature_key_image_and_commitments"
+                    << " inputs=" << tx.vin.size()
+                    << " key_image_inputs=" << key_image_inputs
+                    << " ring_members=" << ring_members
+                    << " rct_name=" << audit_rct_type_name(tx.rct_signatures.type)
+                    << " rct_type=" << static_cast<unsigned>(tx.rct_signatures.type)
+                    << " status=FAIL" << std::endl;
         MERROR_VER("Block with id: " << id  << " has at least one transaction (id: " << tx_id << ") with wrong inputs.");
 
         //TODO: why is this done?  make sure that keeping invalid blocks makes sense.
@@ -5926,6 +6820,14 @@ leave:
         return_tx_to_pool(txs);
         goto leave;
       }
+      audit_tx_step(blockchain_height, tx_id, "inputs_ring_signature_key_image_and_commitments",
+                    " inputs=" + std::to_string(tx.vin.size()) +
+                    " key_image_inputs=" + std::to_string(key_image_inputs) +
+                    " ring_members=" + std::to_string(ring_members) +
+                    " min_ring_size=" + std::to_string(min_ring_size) +
+                    " max_ring_size=" + std::to_string(max_ring_size) +
+                    " rct_name=" + audit_rct_type_name(tx.rct_signatures.type) +
+                    " rct_type=" + std::to_string(static_cast<unsigned>(tx.rct_signatures.type)));
     }
 #if defined(PER_BLOCK_CHECKPOINT)
     else
@@ -5953,6 +6855,10 @@ leave:
       return_tx_to_pool(txs);
       goto leave;
     }
+    audit_tx_step(blockchain_height, tx_id, "type_and_version",
+                  std::string(" type=") + audit_tx_type_name(tx.type) +
+                  " type_id=" + std::to_string(static_cast<unsigned>(tx.type)) +
+                  " version=" + std::to_string(static_cast<unsigned>(tx.version)));
 
     // from HF_VERSION_REJECT_CLEARTEXT_AMOUNTS, confidential txs must not carry a cleartext amount
     if (m_hardfork->get_current_version() >= HF_VERSION_REJECT_CLEARTEXT_AMOUNTS && tx_has_cleartext_confidential_amount(tx)) {
@@ -5962,6 +6868,9 @@ leave:
       return_tx_to_pool(txs);
       goto leave;
     }
+    audit_tx_step(blockchain_height, tx_id, "cleartext_confidential_amount_policy",
+                  " hf_version=" + std::to_string(static_cast<unsigned>(m_hardfork->get_current_version())) +
+                  " forbidden_cleartext_amount_present=no");
 
     TIME_MEASURE_FINISH(cc);
     t_checktx += cc;
@@ -6007,6 +6916,7 @@ leave:
       return_tx_to_pool(txs);
       goto leave;
     }
+    audit_block_step(blockchain_height, "miner_transaction_rules");
   }
 
   uint64_t base_reward = 0;
@@ -6018,6 +6928,7 @@ leave:
     return_tx_to_pool(txs);
     goto leave;
   }
+  audit_block_step(blockchain_height, "miner_reward_fees_weight_and_generated_supply");
   TIME_MEASURE_FINISH(vmt);
 
   TIME_MEASURE_START(vpt);
@@ -6035,6 +6946,7 @@ leave:
       return_tx_to_pool(txs);
       goto leave;
     }
+    audit_block_step(blockchain_height, "protocol_transaction_rules");
   }
 
   if(!validate_protocol_transaction(bl, blockchain_height, m_hardfork->get_current_version(), txs))
@@ -6044,6 +6956,7 @@ leave:
     return_tx_to_pool(txs);
     goto leave;
   }
+  audit_block_step(blockchain_height, "protocol_transaction_validation");
   TIME_MEASURE_FINISH(vpt);
 
   size_t block_weight;
@@ -6078,6 +6991,7 @@ leave:
       std::memset(&new_ybi, 0, sizeof(struct yield_block_info));
       std::memset(&new_abi, 0, sizeof(struct audit_block_info));
       new_height = m_db->add_block(std::make_pair(std::move(bl), std::move(bd)), block_weight, long_term_block_weight, cumulative_difficulty, already_generated_coins, txs, m_nettype, new_ybi, new_abi);
+      audit_block_step(blockchain_height, "database_commit_key_image_uniqueness");
 
       // Update the YBI cache data
       // Insert before erase to avoid losing state on OOM
@@ -6132,6 +7046,7 @@ leave:
   }
 
   bvc.m_added_to_main_chain = true;
+  audit_block_step(blockchain_height, "COMPLETE");
   ++m_sync_counter;
 
   // appears to be a NOP *and* is called elsewhere.  wat?
@@ -6165,6 +7080,8 @@ leave:
 //------------------------------------------------------------------
 bool Blockchain::prune_blockchain(uint32_t pruning_seed)
 {
+  CHECK_AND_ASSERT_MES(!lineage_policy::public_enrollment || !m_lineage_audit.activation(), false,
+      "Pruning is disabled when a SAL1 audit fork is configured; historical transaction proofs must remain available");
   m_tx_pool.lock();
   epee::misc_utils::auto_scope_leave_caller unlocker = epee::misc_utils::create_scope_leave_handler([&](){m_tx_pool.unlock();});
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
@@ -6499,7 +7416,6 @@ bool Blockchain::cleanup_handle_incoming_blocks(bool force_sync)
 
   TIME_MEASURE_FINISH(t1);
   m_blocks_longhash_table.clear();
-  m_scan_table.clear();
   m_blocks_txs_check.clear();
 
   // when we're well clear of the precomputed hashes, free the memory
@@ -6519,22 +7435,6 @@ bool Blockchain::cleanup_handle_incoming_blocks(bool force_sync)
 }
 
 //------------------------------------------------------------------
-void Blockchain::output_scan_worker(const uint64_t amount, const std::vector<uint64_t> &offsets, std::vector<output_data_t> &outputs) const
-{
-  try
-  {
-    m_db->get_output_key(epee::span<const uint64_t>(&amount, 1), offsets, outputs, true);
-  }
-  catch (const std::exception& e)
-  {
-    MERROR_VER("EXCEPTION: " << e.what());
-  }
-  catch (...)
-  {
-
-  }
-}
-
 uint64_t Blockchain::prevalidate_block_hashes(uint64_t height, const std::vector<crypto::hash> &hashes, const std::vector<uint64_t> &weights)
 {
   // new: . . . . . X X X X X . . . . . .
@@ -6668,19 +7568,13 @@ bool Blockchain::has_block_weights(uint64_t height, uint64_t nblocks) const
 }
 
 //------------------------------------------------------------------
-// ND: Speedups:
-// 1. Thread long_hash computations if possible (m_max_prepare_blocks_threads = nthreads, default = 4)
-// 2. Group all amounts (from txs) and related absolute offsets and form a table of tx_prefix_hash
-//    vs [k_image, output_keys] (m_scan_table). This is faster because it takes advantage of bulk queries
-//    and is threaded if possible. The table (m_scan_table) will be used later when querying output
-//    keys.
+// Precompute block proof-of-work hashes in parallel.
 bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete_entry> &blocks_entry, std::vector<block> &blocks)
 {
   MTRACE("Blockchain::" << __func__);
   TIME_MEASURE_START(prepare);
   bool stop_batch;
   uint64_t bytes = 0;
-  size_t total_txs = 0;
   blocks.clear();
 
   // Order of locking must be:
@@ -6710,7 +7604,6 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
     {
       bytes += tx_blob.blob.size();
     }
-    total_txs += entry.txs.size();
   }
   m_bytes_to_sync += bytes;
   while (!(stop_batch = m_db->batch_start(blocks_entry.size(), bytes))) {
@@ -6765,14 +7658,14 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
             return true;
           }
         }
-        if (have_block(block_hash))
+        if (!blocks_exist && have_block(block_hash))
           blocks_exist = true;
 
         std::advance(it, 1);
       }
     }
 
-    for (unsigned i = 0; i < extra && !blocks_exist; i++, blockidx++)
+    for (unsigned i = 0; i < extra; i++, blockidx++)
     {
       block &block = blocks[blockidx];
       crypto::hash block_hash;
@@ -6780,7 +7673,7 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
       if (!parse_and_validate_block_from_blob(it->block, block, block_hash))
         return false;
 
-      if (have_block(block_hash))
+      if (!blocks_exist && have_block(block_hash))
         blocks_exist = true;
 
       std::advance(it, 1);
@@ -6828,10 +7721,8 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
     return true;
   }
 
-  m_fake_scan_time = 0;
   m_fake_pow_calc_time = 0;
 
-  m_scan_table.clear();
 
   TIME_MEASURE_FINISH(prepare);
   m_fake_pow_calc_time = prepare / blocks_entry.size();
@@ -6839,191 +7730,9 @@ bool Blockchain::prepare_handle_incoming_blocks(const std::vector<block_complete
   if (blocks_entry.size() > 1 && threads > 1 && m_show_time_stats)
     MDEBUG("Prepare blocks took: " << prepare << " ms");
 
-  TIME_MEASURE_START(scantable);
-
-  // [input] stores all unique amounts found
-  std::vector < uint64_t > amounts;
-  // [input] stores all absolute_offsets for each amount
-  std::map<uint64_t, std::vector<uint64_t>> offset_map;
-  // [output] stores all output_data_t for each absolute_offset
-  std::map<uint64_t, std::vector<output_data_t>> tx_map;
-  std::vector<std::pair<cryptonote::transaction, crypto::hash>> txes(total_txs);
-
-#define SCAN_TABLE_QUIT(m) \
-        do { \
-            MERROR_VER(m) ;\
-            m_scan_table.clear(); \
-            return false; \
-        } while(0); \
-
-  // generate sorted tables for all amounts and absolute offsets
-  size_t tx_index = 0; //, block_index = 0;
-  for (const auto &entry : blocks_entry)
-  {
-    if (m_cancel)
-      return false;
-
-    for (const auto &tx_blob : entry.txs)
-    {
-      if (tx_index >= txes.size())
-        SCAN_TABLE_QUIT("tx_index is out of sync");
-      transaction &tx = txes[tx_index].first;
-      crypto::hash &tx_prefix_hash = txes[tx_index].second;
-      ++tx_index;
-
-      if (!parse_and_validate_tx_base_from_blob(tx_blob.blob, tx))
-        SCAN_TABLE_QUIT("Could not parse tx from incoming blocks.");
-      cryptonote::get_transaction_prefix_hash(tx, tx_prefix_hash);
-
-      auto its = m_scan_table.find(tx_prefix_hash);
-      if (its != m_scan_table.end())
-        SCAN_TABLE_QUIT("Duplicate tx found from incoming blocks.");
-
-      m_scan_table.emplace(tx_prefix_hash, std::unordered_map<crypto::key_image, std::vector<output_data_t>>());
-      its = m_scan_table.find(tx_prefix_hash);
-      assert(its != m_scan_table.end());
-
-      // get all amounts from tx.vin(s)
-      for (const auto &txin : tx.vin)
-      {
-        const txin_to_key &in_to_key = boost::get < txin_to_key > (txin);
-
-        // check for duplicate
-        auto it = its->second.find(in_to_key.k_image);
-        if (it != its->second.end())
-          SCAN_TABLE_QUIT("Duplicate key_image found from incoming blocks.");
-
-        amounts.push_back(in_to_key.amount);
-      }
-
-      // sort and remove duplicate amounts from amounts list
-      std::sort(amounts.begin(), amounts.end());
-      auto last = std::unique(amounts.begin(), amounts.end());
-      amounts.erase(last, amounts.end());
-
-      // add amount to the offset_map and tx_map
-      for (const uint64_t &amount : amounts)
-      {
-        if (offset_map.find(amount) == offset_map.end())
-          offset_map.emplace(amount, std::vector<uint64_t>());
-
-        if (tx_map.find(amount) == tx_map.end())
-          tx_map.emplace(amount, std::vector<output_data_t>());
-      }
-
-      // add new absolute_offsets to offset_map
-      for (const auto &txin : tx.vin)
-      {
-        const txin_to_key &in_to_key = boost::get < txin_to_key > (txin);
-        // no need to check for duplicate here.
-        // HERE BE DRAGONS!!!
-        // SRCG: ring tweak to indexed per asset_type - DO NOT COMMIT UNTIL IT IS ALL WORKING
-        auto absolute_offsets = relative_output_offsets_to_absolute(in_to_key.key_offsets);
-        //std::vector<uint64_t> asset_offsets = relative_output_offsets_to_absolute(in_to_key.key_offsets);
-        //std::vector<uint64_t> absolute_offsets;
-        //m_db->get_output_id_from_asset_type_output_index(in_to_key.asset_type, asset_offsets, absolute_offsets);
-        // LAND AHOY!!!
-        for (const auto & offset : absolute_offsets)
-          offset_map[in_to_key.amount].push_back(offset);
-
-      }
-    }
-    //++block_index;
-  }
-
-  // sort and remove duplicate absolute_offsets in offset_map
-  for (auto &offsets : offset_map)
-  {
-    std::sort(offsets.second.begin(), offsets.second.end());
-    auto last = std::unique(offsets.second.begin(), offsets.second.end());
-    offsets.second.erase(last, offsets.second.end());
-  }
-
-  // gather all the output keys
-  threads = tpool.get_max_concurrency();
-  if (!m_db->can_thread_bulk_indices())
-    threads = 1;
-
-  if (threads > 1 && amounts.size() > 1)
-  {
-    tools::threadpool::waiter waiter(tpool);
-
-    for (size_t i = 0; i < amounts.size(); i++)
-    {
-      uint64_t amount = amounts[i];
-      tpool.submit(&waiter, boost::bind(&Blockchain::output_scan_worker, this, amount, std::cref(offset_map[amount]), std::ref(tx_map[amount])), true);
-    }
-    if (!waiter.wait())
-      return false;
-  }
-  else
-  {
-    for (size_t i = 0; i < amounts.size(); i++)
-    {
-      uint64_t amount = amounts[i];
-      output_scan_worker(amount, offset_map[amount], tx_map[amount]);
-    }
-  }
-
-  // now generate a table for each tx_prefix and k_image hashes
-  tx_index = 0;
-  for (const auto &entry : blocks_entry)
-  {
-    if (m_cancel)
-      return false;
-
-    for (size_t i = 0; i < entry.txs.size(); ++i)
-    {
-      if (tx_index >= txes.size())
-        SCAN_TABLE_QUIT("tx_index is out of sync");
-      const transaction &tx = txes[tx_index].first;
-      const crypto::hash &tx_prefix_hash = txes[tx_index].second;
-      ++tx_index;
-
-      auto its = m_scan_table.find(tx_prefix_hash);
-      if (its == m_scan_table.end())
-        SCAN_TABLE_QUIT("Tx not found on scan table from incoming blocks.");
-
-      for (const auto &txin : tx.vin)
-      {
-        const txin_to_key &in_to_key = boost::get < txin_to_key > (txin);
-        auto needed_offsets = relative_output_offsets_to_absolute(in_to_key.key_offsets);
-
-        std::vector<output_data_t> outputs;
-        for (const uint64_t & offset_needed : needed_offsets)
-        {
-          size_t pos = 0;
-          bool found = false;
-
-          for (const uint64_t &offset_found : offset_map[in_to_key.amount])
-          {
-            if (offset_needed == offset_found)
-            {
-              found = true;
-              break;
-            }
-
-            ++pos;
-          }
-
-          if (found && pos < tx_map[in_to_key.amount].size())
-            outputs.push_back(tx_map[in_to_key.amount].at(pos));
-          else
-            break;
-        }
-
-        its->second.emplace(in_to_key.k_image, outputs);
-      }
-    }
-  }
-
-  TIME_MEASURE_FINISH(scantable);
-  if (total_txs > 0)
-  {
-    m_fake_scan_time = scantable / total_txs;
-    if(m_show_time_stats)
-      MDEBUG("Prepare scantable took: " << scantable << " ms");
-  }
+  // Input validation resolves outputs by asset index directly from the database.
+  // The old amount-indexed scan table has no consumers in Salvium; building it
+  // here duplicates transaction/output data for the entire synchronization batch.
 
   return true;
 }
@@ -7227,7 +7936,8 @@ void Blockchain::load_compiled_in_block_hashes(const GetCheckpointsCallback& get
         MERROR("Failed to parse expected block hashes hash");
         return;
       }
-      const crypto::hash expected_hash = *reinterpret_cast<const crypto::hash*>(expected_hash_data.data());
+      crypto::hash expected_hash;
+      std::memcpy(std::addressof(expected_hash), expected_hash_data.data(), sizeof(expected_hash));
       if (hash != expected_hash)
       {
         MERROR("Block hash data does not match expected hash");

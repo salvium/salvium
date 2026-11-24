@@ -43,6 +43,7 @@
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -64,6 +65,8 @@
 #include "checkpoints/checkpoints.h"
 #include "cryptonote_basic/hardfork.h"
 #include "blockchain_db/blockchain_db.h"
+#include "lineage_audit.h"
+#include "audit_clearance.h"
 
 namespace tools { class Notify; }
 
@@ -100,6 +103,7 @@ namespace cryptonote
   /************************************************************************/
   class Blockchain
   {
+    friend class lineage_audit;
   public:
     /**
      * @brief container for passing a block and metadata about it on the blockchain
@@ -639,6 +643,29 @@ namespace cryptonote
      * @return false if any input is invalid, otherwise true
      */
     bool check_tx_inputs(transaction& tx, uint64_t& pmax_used_block_height, crypto::hash& max_used_block_id, tx_verification_context &tvc, bool kept_by_block = false) const;
+    void configure_lineage_audit(uint64_t activation, uint64_t opening_height = 0,
+        uint64_t duration = lineage_policy::duration_blocks) { m_lineage_audit.configure(activation, opening_height, duration); }
+    uint64_t lineage_audit_activation() const { return m_lineage_audit.activation(); }
+    uint64_t lineage_audit_opening_height() const { return m_lineage_audit.opening_height(); }
+    uint64_t lineage_audit_closing_height() const { return m_lineage_audit.closing_height(); }
+    bool check_lineage_spend(const transaction& tx, std::string& reason) const;
+    bool check_lineage_disclosure(const block& candidate, std::string& reason) const;
+    std::vector<lineage_audit::status> lineage_status(const std::vector<crypto::key_image>& images) const;
+    std::vector<std::pair<uint64_t, uint64_t>> lineage_outputs(uint64_t from_index, size_t limit, bool& more,
+        const std::string& asset = "SAL1") const;
+    bool check_lineage_tx_sanity(const transaction& tx) const;
+    bool queue_lineage_disclosure(const std::string& data, crypto::hash& id, std::string& reason);
+    std::vector<std::string> pending_lineage_disclosures();
+    std::vector<uint64_t> lineage_disclosure_heights(const std::vector<crypto::hash>& ids) const;
+    void configure_private_audit(network_type net, uint64_t activation, const crypto::public_key& authority)
+    { m_private_audit.configure(net, activation, authority); }
+    uint64_t private_audit_activation() const { return m_private_audit.activation(); }
+    uint64_t private_audit_closing_height() const { return m_private_audit.closing_height(); }
+    bool queue_audit_clearance(const std::string& data, crypto::hash& id, std::string& reason, bool& added);
+    std::vector<std::string> pending_audit_clearances();
+    const crypto::public_key& private_audit_authority() const { return m_private_audit.authority(); }
+    std::vector<audit_clearance_registry::eligible_output> private_audit_outputs(
+        const std::string& asset, uint64_t from, size_t limit, bool& more) const;
 
     /**
      * @brief get fee quantization mask
@@ -1074,16 +1101,6 @@ namespace cryptonote
     network_type get_nettype() const { return m_nettype; }
     
     /**
-     * @brief get a number of outputs of a specific amount
-     *
-     * @param amount the amount
-     * @param offsets the indices (indexed to the amount) of the outputs
-     * @param outputs return-by-reference the outputs collected
-     */
-    void output_scan_worker(const uint64_t amount,const std::vector<uint64_t> &offsets,
-        std::vector<output_data_t> &outputs) const;
-
-    /**
      * @brief computes the "short" and "long" hashes for a set of blocks
      *
      * @param height the height of the first block
@@ -1196,6 +1213,8 @@ namespace cryptonote
      * @return TRUE if the payouts were calculated successfully, FALSE otherwise
      */
     bool calculate_yield_payouts(const uint64_t start_height, std::vector<std::pair<yield_tx_info_carrot, uint64_t>>& yield_payouts);
+    bool calculate_lineage_yield_payouts(uint64_t height,
+        std::vector<std::pair<yield_tx_info_carrot, uint64_t>>& yield_payouts);
 
     /**
      * @brief get the ABI entry for a particular height from the cache
@@ -1263,6 +1282,18 @@ namespace cryptonote
 
 
     BlockchainDB* m_db;
+    mutable lineage_audit m_lineage_audit;
+    mutable audit_clearance_registry m_private_audit;
+    std::unordered_map<crypto::hash, std::string> m_clearance_pending;
+    bool m_clearance_queue_loaded = false;
+    std::chrono::steady_clock::time_point m_clearance_budget_time{};
+    size_t m_clearance_budget = 0;
+    std::string clearance_queue_path(const crypto::hash& id) const;
+    void load_clearance_queue();
+    std::deque<std::string> m_lineage_pending_disclosures;
+    bool m_lineage_queue_loaded = false;
+    void load_lineage_queue();
+    std::string lineage_queue_path(const crypto::hash& id) const;
 
     tx_memory_pool& m_tx_pool;
 
@@ -1273,7 +1304,6 @@ namespace cryptonote
     size_t m_current_block_cumul_weight_median;
 
     // metadata containers
-    std::unordered_map<crypto::hash, std::unordered_map<crypto::key_image, std::vector<output_data_t>>> m_scan_table;
     std::unordered_map<crypto::hash, crypto::hash> m_blocks_longhash_table;
 
     // Keccak hashes for each block and for fast pow checking
@@ -1289,7 +1319,6 @@ namespace cryptonote
     uint64_t m_db_sync_threshold;
     uint64_t m_max_prepare_blocks_threads;
     uint64_t m_fake_pow_calc_time;
-    uint64_t m_fake_scan_time;
     uint64_t m_sync_counter;
     uint64_t m_bytes_to_sync;
     std::vector<uint64_t> m_timestamps;
@@ -1524,7 +1553,7 @@ namespace cryptonote
      * 
      * @return bool indicating payout valid, and the index of the output within miner transaction outputs.
      */
-    std::tuple<bool, size_t> validate_treasury_payout(const transaction& tx, const std::tuple<std::string, std::string, std::string, std::string>& treasury_data, uint8_t hf_version) const;
+    static std::tuple<bool, size_t> validate_treasury_payout(const transaction& tx, const std::tuple<std::string, std::string, std::string, std::string>& treasury_data, uint8_t hf_version);
 
     /**
      * @brief sanity checks a miner transaction before validating an entire block
@@ -1571,6 +1600,9 @@ namespace cryptonote
      * @return false if anything is found wrong with the miner transaction, otherwise true
      */
     bool validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version);
+    static bool validate_miner_reward(const block& b, size_t cumulative_block_weight, uint64_t fee,
+        uint64_t& base_reward, uint64_t already_generated_coins, bool& partial_block_reward,
+        uint8_t version, network_type nettype, uint64_t median_weight);
 
     /**
      * @brief validates a protocol (coinbase) transaction

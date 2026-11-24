@@ -37,4 +37,37 @@ FIND_PATH(UNBOUND_INCLUDE_DIR
   /usr/
 )
 
-find_library(UNBOUND_LIBRARIES unbound)
+if(STATIC)
+  set(_UNBOUND_SAVED_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES})
+  if(MSVC)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .lib .a)
+  else()
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+  endif()
+endif()
+find_library(UNBOUND_LIBRARIES NAMES unbound
+  HINTS ${UNBOUND_ROOT} $ENV{UNBOUND_ROOT}
+  PATH_SUFFIXES lib lib64)
+if(STATIC)
+  set(CMAKE_FIND_LIBRARY_SUFFIXES ${_UNBOUND_SAVED_SUFFIXES})
+  if(NOT "${UNBOUND_LIBRARIES}" MATCHES "\\.(a|lib)$" OR "${UNBOUND_LIBRARIES}" MATCHES "\\.dll\\.a$")
+    message(FATAL_ERROR "Static builds require static Unbound linked to the selected OpenSSL SDK; set UNBOUND_ROOT or UNBOUND_LIBRARIES to that SDK")
+  endif()
+endif()
+
+# Native macOS packages can enable HTTP/2 and other optional dependencies.
+# Their static archives require the private libraries listed by pkg-config.
+if(APPLE AND STATIC AND NOT DEPENDS)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(UNBOUND_PC REQUIRED libunbound)
+  foreach(_unbound_dependency IN LISTS UNBOUND_PC_STATIC_LIBRARIES)
+    if(NOT _unbound_dependency STREQUAL "unbound")
+      find_library(UNBOUND_${_unbound_dependency}_LIBRARY
+        NAMES ${_unbound_dependency}
+        HINTS ${UNBOUND_PC_STATIC_LIBRARY_DIRS}
+        REQUIRED)
+      list(APPEND UNBOUND_LIBRARIES ${UNBOUND_${_unbound_dependency}_LIBRARY})
+    endif()
+  endforeach()
+  list(APPEND UNBOUND_LIBRARIES ${UNBOUND_PC_STATIC_LDFLAGS_OTHER})
+endif()

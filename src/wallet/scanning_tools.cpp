@@ -269,7 +269,7 @@ static std::optional<enote_view_incoming_scan_info_t> view_incoming_scan_carrot_
     const crypto::public_key &main_address_spend_pubkey,
     carrot::carrot_and_legacy_account &account)
 {
-    enote_view_incoming_scan_info_t res;
+    enote_view_incoming_scan_info_t res{};
 
     bool found_in_return = false;
     if (!carrot::try_scan_carrot_coinbase_enote_receiver(enote,
@@ -343,10 +343,9 @@ static std::optional<enote_view_incoming_scan_info_t> view_incoming_scan_carrot_
             .is_subaddress = bool(is_subaddress)
         };
 
-        enote_view_incoming_scan_info_t res;
+        enote_view_incoming_scan_info_t res{};
 
         crypto::secret_key amount_blinding_factor_sk;
-        carrot::payment_id_t payment_id;
         carrot::CarrotEnoteType dummy_enote_type;
         if (!carrot::try_scan_carrot_enote_external_sender(enote,
                 encrypted_payment_id,
@@ -361,7 +360,6 @@ static std::optional<enote_view_incoming_scan_info_t> view_incoming_scan_carrot_
             continue;
 
         memset(&res.payment_id, 0, sizeof(res.payment_id));
-        memcpy(&res.payment_id, &payment_id, sizeof(carrot::payment_id_t));
 
         res.address_spend_pubkey= destination.address_spend_pubkey;
         res.subaddr_index.reset();
@@ -386,14 +384,14 @@ static std::optional<enote_view_incoming_scan_info_t> view_incoming_scan_carrot_
     const carrot::view_incoming_key_device &k_view_dev,
     carrot::carrot_and_legacy_account &account)
 {
-    enote_view_incoming_scan_info_t res;
+    enote_view_incoming_scan_info_t res{};
 
     // assume not a return output
     res.is_return = false;
 
     crypto::secret_key amount_blinding_factor_sk;
-    carrot::payment_id_t payment_id;
-    carrot::janus_anchor_t internal_message;
+    carrot::payment_id_t payment_id{};
+    carrot::janus_anchor_t internal_message{};
     if (!carrot::try_scan_carrot_enote_external_receiver(enote,
         encrypted_payment_id,
         s_sender_receiver_unctx,
@@ -931,10 +929,15 @@ std::optional<crypto::key_image> try_derive_enote_key_image(
     if (!enote_scan_info.subaddr_index)
         return std::nullopt;
 
+    if (enote_scan_info.subaddr_index->derive_type == carrot::AddressDeriveType::PreCarrot &&
+        acc.get_keys().m_spend_secret_key == crypto::null_skey)
+        return std::nullopt;
+
     // if we have a carrot return enote, we return already derived key image
     if (enote_scan_info.is_carrot && enote_scan_info.is_return)
     {
-        return acc.get_return_output_map_ref().at(enote_scan_info.return_address).key_image;
+        const auto image = acc.get_return_output_map_ref().at(enote_scan_info.return_address).key_image;
+        return image == crypto::key_image{} ? std::nullopt : std::optional<crypto::key_image>(image);
     }
 
     // k^j_subext

@@ -56,6 +56,9 @@ using namespace epee;
 #include "common/notify.h"
 #include "hardforks/hardforks.h"
 #include "version.h"
+#include "lineage_audit_policy.h"
+#include "private_audit_policy.h"
+#include "audit_review_authority.h"
 
 #include <boost/filesystem.hpp>
 
@@ -92,6 +95,21 @@ namespace cryptonote
     "keep-fakechain"
   , "Don't delete any existing database when in fakechain mode."
   , false
+  };
+  const command_line::arg_descriptor<uint64_t> arg_regtest_lineage_audit_height = {
+    "regtest-lineage-audit-height", "Isolated regtest only: activate SAL1 lineage quarantine at this height", 0
+  };
+  const command_line::arg_descriptor<uint64_t> arg_regtest_lineage_audit_opening_height = {
+    "regtest-lineage-audit-opening-height", "Isolated regtest only: last block of accepted opening SAL1 inventory", 0
+  };
+  const command_line::arg_descriptor<uint64_t> arg_regtest_lineage_audit_duration = {
+    "regtest-lineage-audit-duration", "Isolated regtest only: enrollment window in blocks (zero replays historical test policy)", lineage_policy::duration_blocks
+  };
+  const command_line::arg_descriptor<uint64_t> arg_regtest_private_audit_height = {
+    "regtest-private-audit-height", "Isolated regtest only: activate developer-signed output clearance", 0
+  };
+  const command_line::arg_descriptor<std::string> arg_regtest_private_audit_public_key = {
+    "regtest-private-audit-public-key", "Isolated regtest only: public clearance authority", ""
   };
   const command_line::arg_descriptor<difficulty_type> arg_fixed_difficulty  = {
     "fixed-difficulty"
@@ -333,6 +351,11 @@ namespace cryptonote
     command_line::add_arg(desc, arg_testnet_on);
     command_line::add_arg(desc, arg_stagenet_on);
     command_line::add_arg(desc, arg_regtest_on);
+    command_line::add_arg(desc, arg_regtest_lineage_audit_height);
+    command_line::add_arg(desc, arg_regtest_lineage_audit_opening_height);
+    command_line::add_arg(desc, arg_regtest_lineage_audit_duration);
+    command_line::add_arg(desc, arg_regtest_private_audit_height);
+    command_line::add_arg(desc, arg_regtest_private_audit_public_key);
     command_line::add_arg(desc, arg_keep_fakechain);
     command_line::add_arg(desc, arg_fixed_difficulty);
     command_line::add_arg(desc, arg_dns_checkpoints);
@@ -401,6 +424,14 @@ namespace cryptonote
       test_drop_download();
 
     epee::debug::g_test_dbg_lock_sleep() = command_line::get_arg(vm, arg_test_dbg_lock_sleep);
+
+    block_sync_size = command_line::get_arg(vm, arg_block_sync_size);
+    if (block_sync_size > CURRENCY_PROTOCOL_MAX_OBJECT_REQUEST_COUNT)
+    {
+      MERROR("Error --block-sync-size cannot be greater than " << CURRENCY_PROTOCOL_MAX_OBJECT_REQUEST_COUNT);
+      return false;
+    }
+
 
     return true;
   }
@@ -678,12 +709,48 @@ namespace cryptonote
       MERROR("Failed to parse block rate notify spec: " << e.what());
     }
 
-    const std::pair<uint8_t, uint64_t> regtest_hard_forks[3] = {std::make_pair(1, 0), std::make_pair(mainnet_hard_forks[num_mainnet_hard_forks-1].version, 1), std::make_pair(0, 0)};
+    const uint64_t test_audit_height = command_line::get_arg(vm, arg_regtest_lineage_audit_height);
+    const uint64_t test_opening_height = command_line::get_arg(vm, arg_regtest_lineage_audit_opening_height);
+    const uint64_t test_audit_duration = command_line::get_arg(vm, arg_regtest_lineage_audit_duration);
+    const uint64_t test_private_height = command_line::get_arg(vm, arg_regtest_private_audit_height);
+    const auto test_private_key = command_line::get_arg(vm, arg_regtest_private_audit_public_key);
+    CHECK_AND_ASSERT_MES(regtest || (!test_private_height && test_private_key.empty()), false,
+        "Private audit test authority and height require --regtest");
+    CHECK_AND_ASSERT_MES(bool(test_private_height) == !test_private_key.empty(), false,
+        "Configure both the private audit test height and authority");
+    CHECK_AND_ASSERT_MES(regtest || test_audit_duration == lineage_policy::duration_blocks, false,
+        "Audit test duration requires --regtest");
+    CHECK_AND_ASSERT_MES(regtest || (!test_audit_height && !test_opening_height), false, "Audit test height requires --regtest");
+    CHECK_AND_ASSERT_MES(!test_opening_height || (test_audit_height && test_opening_height < test_audit_height),
+        false, "Previous audit boundary must precede activation");
+    // Keep existing fixtures at the pre-audit fork until their explicit epoch.
+    const uint64_t test_fork_height = test_private_height ? test_private_height : test_audit_height;
+    std::vector<std::pair<uint8_t, uint64_t>> regtest_hard_forks = {{1, 0},
+        {test_fork_height == 1 ? lineage_policy::fork_version : uint8_t(lineage_policy::fork_version - 1), 1}};
+    if (test_fork_height > 1) regtest_hard_forks.emplace_back(lineage_policy::fork_version, test_fork_height);
+    regtest_hard_forks.emplace_back(0, 0);
     const cryptonote::test_options regtest_test_options = {
-      regtest_hard_forks,
+      regtest_hard_forks.data(),
       0
     };
     const difficulty_type fixed_difficulty = command_line::get_arg(vm, arg_fixed_difficulty);
+    m_blockchain_storage.configure_lineage_audit(regtest ? test_audit_height :
+        m_nettype == MAINNET ? lineage_policy::mainnet_height :
+        m_nettype == TESTNET ? lineage_policy::testnet_height : lineage_policy::stagenet_height,
+        regtest ? test_opening_height : m_nettype == MAINNET ? lineage_policy::mainnet_opening_height :
+        m_nettype == TESTNET ? lineage_policy::testnet_opening_height : lineage_policy::stagenet_opening_height,
+        regtest ? test_audit_duration : lineage_policy::duration_blocks);
+    const uint64_t private_height = regtest ? test_private_height :
+        m_nettype == MAINNET ? private_audit_policy::mainnet_height :
+        m_nettype == TESTNET ? private_audit_policy::testnet_height : private_audit_policy::stagenet_height;
+    const std::string private_key_text = regtest ? test_private_key :
+        m_nettype == MAINNET ? audit_review_authority::mainnet :
+        m_nettype == TESTNET ? audit_review_authority::testnet : audit_review_authority::stagenet;
+    crypto::public_key private_authority = crypto::null_pkey;
+    CHECK_AND_ASSERT_MES(!private_height || epee::string_tools::hex_to_pod(private_key_text, private_authority),
+        false, "The main developer must designate a public signing authority before activating the audit");
+    try { m_blockchain_storage.configure_private_audit(regtest ? FAKECHAIN : m_nettype, private_height, private_authority); }
+    catch (const std::exception& e) { MERROR(e.what()); return false; }
     r = m_blockchain_storage.init(db.release(), m_nettype, m_offline, regtest ? &regtest_test_options : test_options, fixed_difficulty, get_checkpoints);
     CHECK_AND_ASSERT_MES(r, false, "Failed to initialize blockchain storage");
 
@@ -692,15 +759,16 @@ namespace cryptonote
 
     // now that we have a valid m_blockchain_storage, we can clean out any
     // transactions in the pool that do not conform to the current fork
-    m_mempool.validate(m_blockchain_storage.get_current_hard_fork_version());
+    // The persisted transaction pool is a replaceable cache. Bound only this
+    // startup revalidation so an overloaded cache cannot keep P2P and RPC
+    // offline indefinitely. Runtime fork transitions remain unbounded.
+    m_mempool.validate(m_blockchain_storage.get_current_hard_fork_version(),
+      TXPOOL_STARTUP_VALIDATION_MAX_TIME, TXPOOL_STARTUP_VALIDATION_MAX_TXS);
 
     bool show_time_stats = command_line::get_arg(vm, arg_show_time_stats) != 0;
     m_blockchain_storage.set_show_time_stats(show_time_stats);
     CHECK_AND_ASSERT_MES(r, false, "Failed to initialize blockchain storage");
 
-    block_sync_size = command_line::get_arg(vm, arg_block_sync_size);
-    if (block_sync_size > BLOCKS_SYNCHRONIZING_MAX_COUNT)
-      MERROR("Error --block-sync-size cannot be greater than " << BLOCKS_SYNCHRONIZING_MAX_COUNT);
 
     MGINFO("Loading checkpoints");
 
@@ -1099,6 +1167,15 @@ namespace cryptonote
     for (size_t i = 0; i < tx_blobs.size(); i++, ++it) {
       if (!results[i].res)
         continue;
+      if (tx_relay != relay_method::block && !m_blockchain_storage.have_tx(results[i].hash)) {
+        std::string reason;
+        if (!m_blockchain_storage.check_lineage_spend(results[i].tx, reason)) {
+          tvc[i].m_invalid_input = true;
+          tvc[i].m_verifivation_failed = true;
+          results[i].res = false;
+          continue;
+        }
+      }
       if(m_mempool.have_tx(results[i].hash, relay_category::legacy))
       {
         LOG_PRINT_L2("tx " << results[i].hash << "already have transaction in tx_pool");
@@ -1180,6 +1257,21 @@ namespace cryptonote
   bool core::handle_incoming_tx(const tx_blob_entry& tx_blob, tx_verification_context& tvc, relay_method tx_relay, bool relayed)
   {
     return handle_incoming_txs({std::addressof(tx_blob), 1}, {std::addressof(tvc), 1}, tx_relay, relayed);
+  }
+  //-----------------------------------------------------------------------------------------------
+  bool core::handle_incoming_tx_rpc(const tx_blob_entry& tx_blob,
+      tx_verification_context& tvc, const relay_method tx_relay, bool& busy)
+  {
+    busy = false;
+    bool accepted = false;
+    if (!m_rpc_tx_verification_limiter.run([&] {
+          accepted = handle_incoming_tx(tx_blob, tvc, tx_relay, false);
+        }))
+    {
+      busy = true;
+      return false;
+    }
+    return accepted;
   }
   //-----------------------------------------------------------------------------------------------
   bool core::check_tx_semantic(const transaction& tx, bool keeped_by_block) const
@@ -1327,6 +1419,23 @@ namespace cryptonote
     return res;
   }
   //-----------------------------------------------------------------------------------------------
+  size_t core::get_block_sync_response_size(const size_t count) const
+  {
+    const size_t block_weight_limit = std::max<size_t>(
+        m_blockchain_storage.get_current_cumulative_block_weight_limit(),
+        2 * CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5);
+    if (count == 0 || block_weight_limit == 0)
+      return 0;
+
+    const size_t maximum = std::numeric_limits<size_t>::max();
+    if (block_weight_limit > maximum / CRYPTONOTE_BLOCK_SYNC_WIRE_WEIGHT_MULTIPLIER)
+      return maximum;
+    const size_t wire_block_limit = block_weight_limit * CRYPTONOTE_BLOCK_SYNC_WIRE_WEIGHT_MULTIPLIER;
+    if (count > (maximum - CRYPTONOTE_BLOCK_SYNC_RESPONSE_OVERHEAD) / wire_block_limit)
+      return maximum;
+    return count * wire_block_limit + CRYPTONOTE_BLOCK_SYNC_RESPONSE_OVERHEAD;
+  }
+  //-----------------------------------------------------------------------------------------------
   bool core::are_key_images_spent_in_pool(const std::vector<crypto::key_image>& key_im, std::vector<bool> &spent) const
   {
     spent.clear();
@@ -1418,6 +1527,14 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   bool core::add_new_tx(transaction& tx, const crypto::hash& tx_hash, const cryptonote::blobdata &blob, size_t tx_weight, tx_verification_context& tvc, relay_method tx_relay, bool relayed)
   {
+    if (tx_relay != relay_method::block && !m_blockchain_storage.have_tx(tx_hash)) {
+      std::string reason;
+      if (!m_blockchain_storage.check_lineage_spend(tx, reason)) {
+        tvc.m_invalid_input = true;
+        tvc.m_verifivation_failed = true;
+        return false;
+      }
+    }
     if(m_mempool.have_tx(tx_hash, relay_category::legacy))
     {
       LOG_PRINT_L2("tx " << tx_hash << "already have transaction in tx_pool");

@@ -168,8 +168,9 @@ int BlockchainLMDB::compare_uint64(const MDB_val *a, const MDB_val *b)
 
 int BlockchainLMDB::compare_hash32(const MDB_val *a, const MDB_val *b)
 {
-  uint32_t *va = (uint32_t*) a->mv_data;
-  uint32_t *vb = (uint32_t*) b->mv_data;
+  uint32_t va[8], vb[8];
+  memcpy(va, a->mv_data, sizeof(va));
+  memcpy(vb, b->mv_data, sizeof(vb));
   for (int n = 7; n >= 0; n--)
   {
     if (va[n] == vb[n])
@@ -734,18 +735,13 @@ bool BlockchainLMDB::need_resize(uint64_t threshold_size) const
   float resize_percent = RESIZE_PERCENT;
   MDEBUG(boost::format("Percent used: %.04f  Percent threshold: %.04f") % (100.*size_used/mei.me_mapsize) % (100.*resize_percent));
 
-  if (threshold_size > 0)
+  if (threshold_size > 0 && mei.me_mapsize - size_used <= threshold_size)
   {
-    if (mei.me_mapsize - size_used < threshold_size)
-    {
-      MINFO("Threshold met (size-based)");
-      return true;
-    }
-    else
-      return false;
+    MINFO("Threshold met (size-based)");
+    return true;
   }
 
-  if ((double)size_used / mei.me_mapsize  > resize_percent)
+  if ((double)size_used / mei.me_mapsize >= resize_percent)
   {
     MINFO("Threshold met (percent-based)");
     return true;
@@ -856,7 +852,7 @@ estim:
   MDEBUG("estimated average block size for batch: " << avg_block_size);
 
   // bigger safety margin on smaller block sizes
-  if (batch_fudge_factor < 5000.0)
+  if (!batch_bytes && batch_fudge_factor < 5000.0)
     batch_fudge_factor = 5000.0;
   threshold_size = avg_block_size * db_expand_factor * batch_fudge_factor;
   return threshold_size;
@@ -1632,7 +1628,12 @@ uint64_t BlockchainLMDB::add_transaction_data(const crypto::hash& blk_hash, cons
     for (const auto &rollup_tx: tx.layer2_rollup_data.txs) {
       MDB_val_set(rtx_key, tx.rollup_binding_tag);
       MDB_val_set(rtx_val, rollup_tx);
-      result = mdb_cursor_put(m_cur_rollup_tx_info, &rtx_key, &rtx_val, MDB_APPENDDUP);
+      // Authorization hashes are not ordered in transaction proposal order.
+      // Let LMDB insert each duplicate in its proper position; APPENDDUP can
+      // otherwise omit valid authorizations from a multi-transfer batch.
+      result = mdb_cursor_put(m_cur_rollup_tx_info, &rtx_key, &rtx_val, 0);
+      if (result)
+        throw0(DB_ERROR(lmdb_error("Failed to add rollup transaction authorization: ", result).c_str()));
     }
   }
   
@@ -3942,8 +3943,29 @@ bool BlockchainLMDB::prune_worker(int mode, uint32_t pruning_seed)
     throw0(DB_ERROR(lmdb_error("Failed to retrieve or create pruning seed: ", result).c_str()));
   }
 
+  MDB_val_str(pruning_progress_key, "pruning_progress");
+  crypto::hash pruning_progress{};
+  bool resume_pruning = false;
+  if (mode != prune_mode_check)
+  {
+    result = mdb_get(txn, m_properties, &pruning_progress_key, &v);
+    if (result == 0)
+    {
+      if (v.mv_size != sizeof(pruning_progress))
+        throw0(DB_ERROR("Failed to retrieve pruning progress: unexpected value size"));
+      memcpy(&pruning_progress, v.mv_data, sizeof(pruning_progress));
+      resume_pruning = true;
+    }
+    else if (result != MDB_NOTFOUND)
+    {
+      throw0(DB_ERROR(lmdb_error("Failed to retrieve pruning progress: ", result).c_str()));
+    }
+  }
+
   if (mode == prune_mode_check)
     MINFO("Checking blockchain pruning...");
+  else if (resume_pruning)
+    MINFO("Resuming interrupted blockchain pruning...");
   else
     MINFO("Pruning blockchain...");
 
@@ -3959,7 +3981,7 @@ bool BlockchainLMDB::prune_worker(int mode, uint32_t pruning_seed)
     throw0(DB_ERROR(lmdb_error("Failed to open a cursor for txs_prunable_tip: ", result).c_str()));
   const uint64_t blockchain_height = height();
 
-  if (prune_tip_table)
+  if (prune_tip_table || resume_pruning)
   {
     MDB_cursor_op op = MDB_FIRST;
     while (1)
@@ -4020,13 +4042,25 @@ bool BlockchainLMDB::prune_worker(int mode, uint32_t pruning_seed)
       }
     }
   }
-  else
+  // A resumed operation still needs the historical pass after pruning newly matured tip records.
+  if (!prune_tip_table || resume_pruning)
   {
     MDB_cursor *c_tx_indices;
     result = mdb_cursor_open(txn, m_tx_indices, &c_tx_indices);
     if (result)
       throw0(DB_ERROR(lmdb_error("Failed to open a cursor for tx_indices: ", result).c_str()));
     MDB_cursor_op op = MDB_FIRST;
+    if (resume_pruning)
+    {
+      MDB_val_set(progress, pruning_progress);
+      result = mdb_cursor_get(c_tx_indices, (MDB_val*)&zerokval, &progress, MDB_GET_BOTH);
+      if (result == 0)
+        op = MDB_NEXT;
+      else if (result == MDB_NOTFOUND)
+        MWARNING("Pruning progress transaction not found, restarting from the beginning");
+      else
+        throw0(DB_ERROR(lmdb_error("Failed to restore pruning progress: ", result).c_str()));
+    }
     while (1)
     {
       int ret = mdb_cursor_get(c_tx_indices, &k, &v, op);
@@ -4107,6 +4141,11 @@ bool BlockchainLMDB::prune_worker(int mode, uint32_t pruning_seed)
       if (mode != prune_mode_check && commit_counter >= 4096)
       {
         MDEBUG("Committing txn at checkpoint...");
+        // Commit the cursor position with the deletions so a restart cannot skip uncommitted work.
+        MDB_val_set(progress, ti.key);
+        result = mdb_put(txn, m_properties, &pruning_progress_key, &progress, 0);
+        if (result)
+          throw0(DB_ERROR(lmdb_error("Failed to save pruning progress: ", result).c_str()));
         txn.commit();
         result = mdb_txn_begin(m_env, NULL, 0, txn);
         if (result)
@@ -4133,6 +4172,13 @@ bool BlockchainLMDB::prune_worker(int mode, uint32_t pruning_seed)
       }
     }
     mdb_cursor_close(c_tx_indices);
+
+    if (mode != prune_mode_check)
+    {
+      result = mdb_del(txn, m_properties, &pruning_progress_key, NULL);
+      if (result && result != MDB_NOTFOUND)
+        throw0(DB_ERROR(lmdb_error("Failed to clear pruning progress: ", result).c_str()));
+    }
   }
 
   if ((result = mdb_stat(txn, m_txs_prunable, &db_stats)))
@@ -4503,7 +4549,8 @@ std::pair<std::vector<uint64_t>, uint64_t> BlockchainLMDB::get_block_cumulative_
     //  throw0(BLOCK_DNE(std::string("Attempt to get rct distribution failed - '" + asset_type + "' not found").c_str()));
     res.push_back(rct_count_info[asset_type_id]);
 
-    if (height == heights[heights.size() - CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE])
+    if (heights.size() >= CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE &&
+        height == heights[heights.size() - CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE])
       num_spendable_global_outs = rct_count_info[asset_type_id];
 
   }
@@ -5825,6 +5872,27 @@ uint64_t BlockchainLMDB::get_output_id_by_asset_index(const std::string &asset_t
   return output_ids[0];
 }
 
+uint64_t BlockchainLMDB::get_legacy_output_id_by_asset_index(const std::string& asset_type, uint64_t index) const
+{
+  check_open();
+  if (!m_rct_index_realigned) return get_output_id_by_asset_index(asset_type, index);
+  TXN_PREFIX_RDONLY();
+  MDB_cursor* raw_cursor = nullptr;
+  int result = mdb_cursor_open(m_txn, m_output_type_refs_backup, &raw_cursor);
+  if (result) throw0(DB_ERROR(lmdb_error("Cannot open preserved historical ring index: ", result).c_str()));
+  std::unique_ptr<MDB_cursor, decltype(&mdb_cursor_close)> cursor(raw_cursor, &mdb_cursor_close);
+  MDB_val_copy<uint32_t> key(cryptonote::asset_id_from_type(asset_type));
+  MDB_val_copy<uint64_t> value(index);
+  result = mdb_cursor_get(cursor.get(), &key, &value, MDB_GET_BOTH);
+  if (result == MDB_NOTFOUND) throw1(OUTPUT_DNE("Historical ring index is missing from the preserved reference table"));
+  if (result) throw0(DB_ERROR(lmdb_error("Cannot read preserved historical ring index: ", result).c_str()));
+  if (value.mv_size != sizeof(output_type_ref)) throw0(DB_ERROR("Invalid historical ring reference size"));
+  output_type_ref reference;
+  std::memcpy(&reference, value.mv_data, sizeof(reference));
+  if (reference.asset_type_output_index != index) throw0(DB_ERROR("Historical ring reference index mismatch"));
+  return reference.output_id;
+}
+
 void BlockchainLMDB::get_output_id_from_asset_type_output_index(const std::string asset_type_str, const std::vector<uint64_t> &asset_type_output_indices, std::vector<uint64_t> &output_indices) const
 {
   LOG_PRINT_L3("BlockchainLMDB::" << __func__);
@@ -5944,9 +6012,7 @@ std::vector<std::vector<std::pair<uint64_t, uint64_t>>> BlockchainLMDB::get_tx_a
   {
     int result = mdb_cursor_get(m_cur_tx_outputs, &k_tx_id, &v, op);
     if (result == MDB_NOTFOUND)
-      LOG_PRINT_L0("WARNING: Unexpected: tx has no amount indices stored in "
-          "tx_outputs, but it should have an empty entry even if it's a tx without "
-          "outputs");
+      throw0(DB_ERROR("Unexpected: tx has no amount indices stored in tx_outputs, but it should have an empty entry even if it's a tx without outputs"));
     else if (result)
       throw0(DB_ERROR(lmdb_error("DB error attempting to get data for tx_outputs[tx_index]", result).c_str()));
 

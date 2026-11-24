@@ -28,7 +28,9 @@
 // 
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
+#include <cstring>
 #include <regex>
+#include <unordered_set>
 #include <boost/preprocessor/stringize.hpp>
 #include <boost/uuid/nil_generator.hpp>
 #include <boost/filesystem.hpp>
@@ -49,6 +51,7 @@ using namespace epee;
 #include "cryptonote_config.h"
 #include "cryptonote_basic/merge_mining.h"
 #include "cryptonote_core/tx_sanity_check.h"
+#include "cryptonote_core/lineage_audit_policy.h"
 #include "misc_language.h"
 #include "net/local_ip.h"
 #include "net/parse.h"
@@ -56,6 +59,7 @@ using namespace epee;
 #include "crypto/hash.h"
 #include "rpc/rpc_args.h"
 #include "rpc/rpc_handler.h"
+#include "rpc/rpc_request_limits.h"
 #include "rpc/rpc_payment_costs.h"
 #include "rpc/rpc_payment_signature.h"
 #include "core_rpc_server_error_codes.h"
@@ -78,6 +82,10 @@ static constexpr size_t BLOCK_SIZE_SANITY_LEEWAY_RPC = 100;
 #define RESTRICTED_TRANSACTIONS_COUNT 100
 #define RESTRICTED_SPENT_KEY_IMAGES_COUNT 5000
 #define RESTRICTED_BLOCK_COUNT 1000
+static constexpr size_t MAX_BLOCK_HEADERS_REQUEST = 1000;
+static constexpr uint64_t MAX_FEE_ESTIMATE_GRACE_BLOCKS = 100;
+static constexpr uint64_t MAX_RAW_YIELD_INFO_BLOCKS = 1000;
+static constexpr uint64_t MAX_GENERATE_BLOCKS = 500;
 static constexpr size_t MAX_GET_TRANSACTIONS_COUNT = 1000;
 static constexpr size_t MAX_GET_OUTPUTS_COUNT = 50000;
 static constexpr size_t MAX_SPENT_KEY_IMAGES_COUNT = 50000;
@@ -109,6 +117,16 @@ namespace
 
     offset = std::distance(tx_extra.begin(), match) + 2;
     return true;
+  }
+
+  static bool is_local_management_address(const epee::net_utils::network_address &address)
+  {
+    return address.is_loopback() || address.is_local();
+  }
+
+  static bool is_local_management_subnet(const epee::net_utils::ipv4_network_subnet &subnet)
+  {
+    return subnet.is_loopback() || subnet.is_local();
   }
 
   class RPCTracker
@@ -181,6 +199,14 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------
   void core_rpc_server::init_options(boost::program_options::options_description& desc)
   {
+    command_line::add_arg(desc, arg_salchat_enabled);
+    command_line::add_arg(desc, arg_salchat_max_packet_bytes);
+    command_line::add_arg(desc, arg_salchat_max_cache_bytes);
+    command_line::add_arg(desc, arg_salchat_max_cache_messages);
+    command_line::add_arg(desc, arg_salchat_max_ttl);
+    command_line::add_arg(desc, arg_salchat_relay_fanout);
+    command_line::add_arg(desc, arg_salchat_max_peer_kbps);
+    command_line::add_arg(desc, arg_salchat_max_global_kbps);
     command_line::add_arg(desc, arg_rpc_bind_port);
     command_line::add_arg(desc, arg_rpc_restricted_bind_port);
     command_line::add_arg(desc, arg_restricted_rpc);
@@ -267,20 +293,33 @@ namespace cryptonote
     constexpr const uint32_t credits_per_hash_threshold = 0;
     constexpr const bool rpc_payment_enabled = credits_per_hash_threshold != 0;
 
-    if (address.empty())
+    try
     {
-      m_bootstrap_daemon.reset(nullptr);
+      if (address.empty())
+      {
+        m_bootstrap_daemon.reset(nullptr);
+      }
+      else if (address == "auto")
+      {
+        auto get_nodes = [this]() {
+          return get_public_nodes(credits_per_hash_threshold);
+        };
+        m_bootstrap_daemon.reset(new bootstrap_daemon(std::move(get_nodes), rpc_payment_enabled, m_bootstrap_daemon_proxy.empty() ? proxy : m_bootstrap_daemon_proxy));
+      }
+      else
+      {
+        m_bootstrap_daemon.reset(new bootstrap_daemon(address, credentials, rpc_payment_enabled, m_bootstrap_daemon_proxy.empty() ? proxy : m_bootstrap_daemon_proxy));
+      }
     }
-    else if (address == "auto")
+    catch (const std::exception &e)
     {
-      auto get_nodes = [this]() {
-        return get_public_nodes(credits_per_hash_threshold);
-      };
-      m_bootstrap_daemon.reset(new bootstrap_daemon(std::move(get_nodes), rpc_payment_enabled, m_bootstrap_daemon_proxy.empty() ? proxy : m_bootstrap_daemon_proxy));
+      MERROR("Failed to configure bootstrap daemon: " << e.what());
+      return false;
     }
-    else
+    catch (...)
     {
-      m_bootstrap_daemon.reset(new bootstrap_daemon(address, credentials, rpc_payment_enabled, m_bootstrap_daemon_proxy.empty() ? proxy : m_bootstrap_daemon_proxy));
+      MERROR("Failed to configure bootstrap daemon: unknown exception");
+      return false;
     }
 
     m_should_use_bootstrap_daemon = m_bootstrap_daemon.get() != nullptr;
@@ -499,7 +538,7 @@ namespace cryptonote
       auto it = m_host_fails_score.find(ctx->m_remote_address.host_str());
       CHECK_AND_ASSERT_MES(it != m_host_fails_score.end(), false, "internal error");
       it->second = RPC_IP_FAILS_BEFORE_BLOCK/2;
-      m_p2p.block_host(ctx->m_remote_address);
+      m_p2p.block_host_automatically(ctx->m_remote_address);
     }
     return true;
   }
@@ -509,7 +548,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_height(const COMMAND_RPC_GET_HEIGHT::request& req, COMMAND_RPC_GET_HEIGHT::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_height);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_HEIGHT>(invoke_http_mode::JON, "/getheight", req, res, r))
       return r;
 
@@ -524,7 +563,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_info(const COMMAND_RPC_GET_INFO::request& req, COMMAND_RPC_GET_INFO::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_info);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_INFO>(invoke_http_mode::JON, "/getinfo", req, res, r))
     {
       {
@@ -642,7 +681,7 @@ namespace cryptonote
     }
     if (use_bootstrap_daemon)
     {
-      bool r;
+      bool r = false;
       return use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BLOCKS_FAST>(invoke_http_mode::BIN, "/getblocks.bin", req, res, r);
     }
 
@@ -831,7 +870,7 @@ namespace cryptonote
     bool core_rpc_server::on_get_alt_blocks_hashes(const COMMAND_RPC_GET_ALT_BLOCKS_HASHES::request& req, COMMAND_RPC_GET_ALT_BLOCKS_HASHES::response& res, const connection_context *ctx)
     {
       RPC_TRACKER(get_alt_blocks_hashes);
-      bool r;
+      bool r = false;
       if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_ALT_BLOCKS_HASHES>(invoke_http_mode::JON, "/get_alt_blocks_hashes", req, res, r))
         return r;
 
@@ -858,7 +897,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_blocks_by_height(const COMMAND_RPC_GET_BLOCKS_BY_HEIGHT::request& req, COMMAND_RPC_GET_BLOCKS_BY_HEIGHT::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_blocks_by_height);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BLOCKS_BY_HEIGHT>(invoke_http_mode::BIN, "/getblocks_by_height.bin", req, res, r))
       return r;
 
@@ -900,7 +939,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_hashes(const COMMAND_RPC_GET_HASHES_FAST::request& req, COMMAND_RPC_GET_HASHES_FAST::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_hashes);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_HASHES_FAST>(invoke_http_mode::BIN, "/gethashes.bin", req, res, r))
       return r;
 
@@ -923,7 +962,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_outs_bin(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMAND_RPC_GET_OUTPUTS_BIN::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_outs_bin);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_OUTPUTS_BIN>(invoke_http_mode::BIN, "/get_outs.bin", req, res, r))
       return r;
 
@@ -959,7 +998,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_outs(const COMMAND_RPC_GET_OUTPUTS::request& req, COMMAND_RPC_GET_OUTPUTS::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_outs);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_OUTPUTS>(invoke_http_mode::JON, "/get_outs", req, res, r))
       return r;
 
@@ -1074,7 +1113,9 @@ namespace cryptonote
         res.status = "Failed, size of data mismatch";
         return true;
       }
-      vh.push_back(*reinterpret_cast<const crypto::hash*>(b.data()));
+      crypto::hash tx_hash;
+      std::memcpy(std::addressof(tx_hash), b.data(), sizeof(tx_hash));
+      vh.push_back(tx_hash);
     }
     std::vector<crypto::hash> missed_txs;
     std::vector<std::tuple<crypto::hash, cryptonote::blobdata, crypto::hash, cryptonote::blobdata>> txs;
@@ -1326,7 +1367,9 @@ namespace cryptonote
         res.status = "Failed, size of data mismatch";
         return true;
       }
-      key_images.push_back(*reinterpret_cast<const crypto::key_image*>(b.data()));
+      crypto::key_image key_image;
+      std::memcpy(std::addressof(key_image), b.data(), sizeof(key_image));
+      key_images.push_back(key_image);
     }
     std::vector<bool> spent_status;
     bool r = m_core.are_key_images_spent(key_images, spent_status);
@@ -1423,10 +1466,21 @@ namespace cryptonote
       return true;
     }
 
-    uint64_t output_count = m_core.get_blockchain_storage().get_num_mature_outputs(req.source_asset_type);
-    bool ok = cryptonote::tx_sanity_check(tx_blob, output_count);
+    auto& chain = m_core.get_blockchain_storage();
+    bool ok;
+    {
+      CRITICAL_REGION_LOCAL(chain);
+      if ((chain.private_audit_activation() && chain.get_current_blockchain_height() >= chain.private_audit_activation()) ||
+          (lineage_policy::consensus_enforcement && chain.lineage_audit_closing_height() &&
+          chain.get_current_blockchain_height() >= chain.lineage_audit_activation())) {
+        transaction tx;
+        ok = parse_and_validate_tx_from_blob(tx_blob, tx) && chain.check_lineage_tx_sanity(tx);
+      } else {
+        ok = cryptonote::tx_sanity_check(tx_blob, chain.get_num_mature_outputs(req.source_asset_type));
+      }
+    }
     if (!ok) {
-      if (req.do_sanity_checks && !cryptonote::tx_sanity_check(tx_blob, output_count)) {
+      if (req.do_sanity_checks) {
         res.status = "Failed";
         res.reason = "Sanity check failed";
         res.sanity_check_failed = true;
@@ -1438,7 +1492,19 @@ namespace cryptonote
     if (!skip_validation)
     {
       tx_verification_context tvc{};
-      if(!m_core.handle_incoming_tx({tx_blob, crypto::null_hash}, tvc, (req.do_not_relay ? relay_method::none : relay_method::local), false) || tvc.m_verifivation_failed)
+      bool verification_busy = false;
+      const relay_method tx_relay = req.do_not_relay ? relay_method::none : relay_method::local;
+      const bool is_loopback = !ctx || ctx->m_remote_address.is_loopback();
+      const bool accepted = is_loopback
+        ? m_core.handle_incoming_tx({tx_blob, crypto::null_hash}, tvc, tx_relay, false)
+        : m_core.handle_incoming_tx_rpc({tx_blob, crypto::null_hash}, tvc, tx_relay, verification_busy);
+      if (verification_busy)
+      {
+        res.status = CORE_RPC_STATUS_BUSY;
+        res.reason = "Transaction verification is temporarily busy";
+        return true;
+      }
+      if(!accepted || tvc.m_verifivation_failed)
       {
         res.status = "Failed";
         std::string reason = "";
@@ -1737,16 +1803,34 @@ namespace cryptonote
   bool core_rpc_server::on_set_log_categories(const COMMAND_RPC_SET_LOG_CATEGORIES::request& req, COMMAND_RPC_SET_LOG_CATEGORIES::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(set_log_categories);
-    mlog_set_log(req.categories.c_str());
-    res.categories = mlog_get_categories();
-    res.status = CORE_RPC_STATUS_OK;
+    constexpr size_t kMaxCategoriesSize = 4096;
+    if (req.categories.size() > kMaxCategoriesSize)
+    {
+      res.status = "Error: log categories string too long";
+      return true;
+    }
+
+    try
+    {
+      mlog_set_log(req.categories.c_str());
+      res.categories = mlog_get_categories();
+      res.status = CORE_RPC_STATUS_OK;
+    }
+    catch (const std::exception &e)
+    {
+      res.status = std::string("Failed to set log categories: ") + e.what();
+    }
+    catch (...)
+    {
+      res.status = "Failed to set log categories: unknown exception";
+    }
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------------
   bool core_rpc_server::on_get_transaction_pool(const COMMAND_RPC_GET_TRANSACTION_POOL::request& req, COMMAND_RPC_GET_TRANSACTION_POOL::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_transaction_pool);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_TRANSACTION_POOL>(invoke_http_mode::JON, "/get_transaction_pool", req, res, r))
       return r;
 
@@ -1772,7 +1856,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_transaction_pool_hashes_bin(const COMMAND_RPC_GET_TRANSACTION_POOL_HASHES_BIN::request& req, COMMAND_RPC_GET_TRANSACTION_POOL_HASHES_BIN::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_transaction_pool_hashes);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_TRANSACTION_POOL_HASHES_BIN>(invoke_http_mode::JON, "/get_transaction_pool_hashes.bin", req, res, r))
       return r;
 
@@ -1796,7 +1880,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_transaction_pool_hashes(const COMMAND_RPC_GET_TRANSACTION_POOL_HASHES::request& req, COMMAND_RPC_GET_TRANSACTION_POOL_HASHES::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_transaction_pool_hashes);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_TRANSACTION_POOL_HASHES>(invoke_http_mode::JON, "/get_transaction_pool_hashes", req, res, r))
       return r;
 
@@ -1824,7 +1908,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_transaction_pool_stats(const COMMAND_RPC_GET_TRANSACTION_POOL_STATS::request& req, COMMAND_RPC_GET_TRANSACTION_POOL_STATS::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_transaction_pool_stats);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_TRANSACTION_POOL_STATS>(invoke_http_mode::JON, "/get_transaction_pool_stats", req, res, r))
       return r;
 
@@ -1841,20 +1925,48 @@ namespace cryptonote
   bool core_rpc_server::on_set_bootstrap_daemon(const COMMAND_RPC_SET_BOOTSTRAP_DAEMON::request& req, COMMAND_RPC_SET_BOOTSTRAP_DAEMON::response& res, const connection_context *ctx)
   {
     PERF_TIMER(on_set_bootstrap_daemon);
+    try
+    {
+      constexpr size_t kMaxAddressSize = 1024;
+      constexpr size_t kMaxProxySize = 1024;
+      constexpr size_t kMaxCredentialSize = 1024;
+      if (req.address.size() > kMaxAddressSize || req.proxy.size() > kMaxProxySize || req.username.size() > kMaxCredentialSize || req.password.size() > kMaxCredentialSize)
+      {
+        res.status = "Failed to set bootstrap daemon: input too long";
+        return true;
+      }
+      if (!req.address.empty() && req.address != "auto")
+      {
+        auto na_parsed = net::get_network_address(req.address, 0);
+        if (!na_parsed)
+        {
+          res.status = "Failed to set bootstrap daemon: invalid address format";
+          return true;
+        }
+      }
 
-    boost::optional<epee::net_utils::http::login> credentials;
-    if (!req.username.empty() || !req.password.empty())
-    {
-      credentials = epee::net_utils::http::login(req.username, req.password);
-    }
+      boost::optional<epee::net_utils::http::login> credentials;
+      if (!req.username.empty() || !req.password.empty())
+      {
+        credentials = epee::net_utils::http::login(req.username, req.password);
+      }
 
-    if (set_bootstrap_daemon(req.address, credentials, req.proxy))
-    {
-      res.status = CORE_RPC_STATUS_OK;
+      if (set_bootstrap_daemon(req.address, credentials, req.proxy))
+      {
+        res.status = CORE_RPC_STATUS_OK;
+      }
+      else
+      {
+        res.status = "Failed to set bootstrap daemon";
+      }
     }
-    else
+    catch (const std::exception &e)
     {
-      res.status = "Failed to set bootstrap daemon";
+      res.status = std::string("Failed to set bootstrap daemon: ") + e.what();
+    }
+    catch (...)
+    {
+      res.status = "Failed to set bootstrap daemon: unknown exception";
     }
 
     return true;
@@ -1930,6 +2042,160 @@ namespace cryptonote
     return 0;
   }
   //------------------------------------------------------------------------------------------------------------------------------
+  bool core_rpc_server::on_private_audit_status(const COMMAND_RPC_LINEAGE_AUDIT_STATUS::request& req,
+      COMMAND_RPC_LINEAGE_AUDIT_STATUS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    if (!req.key_images.empty() || !req.disclosure_ids.empty()) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Private audit status takes no ownership identifiers"; return false;
+    }
+    auto& chain = m_core.get_blockchain_storage();
+    CRITICAL_REGION_LOCAL(chain);
+    res.activation_height = chain.private_audit_activation();
+    res.opening_height = chain.lineage_audit_opening_height();
+    res.closing_height = chain.private_audit_closing_height();
+    res.candidate_height = chain.get_current_blockchain_height();
+    res.authority = string_tools::pod_to_hex(chain.private_audit_authority());
+    res.max_output_proofs_per_block = lineage_limits::max_outputs;
+    res.max_enrollment_bytes_per_block = lineage_limits::max_bytes;
+    res.status = CORE_RPC_STATUS_OK; return true;
+  }
+  bool core_rpc_server::on_private_audit_outputs(const COMMAND_RPC_LINEAGE_AUDIT_OUTPUTS::request& req,
+      COMMAND_RPC_LINEAGE_AUDIT_OUTPUTS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    try {
+      if (!req.limit || req.limit > 1000) throw std::runtime_error("Audit page limit must be 1 through 1000");
+      auto& chain = m_core.get_blockchain_storage();
+      CRITICAL_REGION_LOCAL(chain);
+      res.activation_height = chain.private_audit_activation();
+      res.closing_height = chain.private_audit_closing_height();
+      res.candidate_height = chain.get_current_blockchain_height();
+      res.tip_hash = string_tools::pod_to_hex(chain.get_tail_id()); res.asset_type = req.asset_type;
+      for (const auto& output : chain.private_audit_outputs(req.asset_type, req.from_index, req.limit, res.more))
+        res.outputs.push_back({output.asset_index, output.height});
+      res.status = CORE_RPC_STATUS_OK; return true;
+    } catch (const std::exception& e) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM; error_resp.message = e.what(); return false;
+    }
+  }
+  bool core_rpc_server::on_submit_audit_clearance(const COMMAND_RPC_SUBMIT_LINEAGE_DISCLOSURE::request& req,
+      COMMAND_RPC_SUBMIT_LINEAGE_DISCLOSURE::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    std::string data, reason; crypto::hash id; bool added = false;
+    if (req.data.size() > 2 * lineage_limits::max_bytes || !string_tools::parse_hexstr_to_binbuff(req.data, data) ||
+        !m_core.get_blockchain_storage().queue_audit_clearance(data, id, reason, added)) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = reason.empty() ? "Invalid signed clearance batch" : reason; return false;
+    }
+    if (added) m_core.get_protocol()->relay_audit_clearance(data, boost::uuids::nil_uuid());
+    res.disclosure_id = string_tools::pod_to_hex(id); res.status = CORE_RPC_STATUS_OK; return true;
+  }
+  bool core_rpc_server::on_submit_lineage_disclosure(const COMMAND_RPC_SUBMIT_LINEAGE_DISCLOSURE::request& req,
+      COMMAND_RPC_SUBMIT_LINEAGE_DISCLOSURE::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    std::string data, reason;
+    crypto::hash id;
+    if (req.data.size() > 2 * lineage_limits::max_bytes || !string_tools::parse_hexstr_to_binbuff(req.data, data) ||
+        !m_core.get_blockchain_storage().queue_lineage_disclosure(data, id, reason)) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = reason.empty() ? "Invalid audit disclosure" : reason;
+      return false;
+    }
+    m_core.get_protocol()->relay_wallet_audit(data, boost::uuids::nil_uuid());
+    res.disclosure_id = string_tools::pod_to_hex(id);
+    res.status = CORE_RPC_STATUS_OK;
+    return true;
+  }
+
+  bool core_rpc_server::on_lineage_audit_outputs(const COMMAND_RPC_LINEAGE_AUDIT_OUTPUTS::request& req,
+      COMMAND_RPC_LINEAGE_AUDIT_OUTPUTS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    if (!lineage_policy::consensus_enforcement) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Lineage output allow-lists are disabled; descendants are review-only";
+      return false;
+    }
+    if (!req.limit || req.limit > 1000) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Audit output page limit must be 1 through 1000";
+      return false;
+    }
+    try {
+      auto& chain = m_core.get_blockchain_storage();
+      CRITICAL_REGION_LOCAL(chain);
+      res.activation_height = chain.lineage_audit_activation();
+      res.closing_height = chain.lineage_audit_closing_height();
+      res.candidate_height = chain.get_current_blockchain_height();
+      res.tip_hash = string_tools::pod_to_hex(chain.get_tail_id());
+      res.asset_type = req.asset_type;
+      for (const auto& output : chain.lineage_outputs(req.from_index, req.limit, res.more, req.asset_type))
+        res.outputs.push_back({output.first, output.second});
+      res.status = CORE_RPC_STATUS_OK;
+      return true;
+    } catch (const std::exception& error) {
+      error_resp.code = CORE_RPC_ERROR_CODE_INTERNAL_ERROR;
+      error_resp.message = error.what();
+      return false;
+    }
+  }
+
+  bool core_rpc_server::on_lineage_audit_status(const COMMAND_RPC_LINEAGE_AUDIT_STATUS::request& req,
+      COMMAND_RPC_LINEAGE_AUDIT_STATUS::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    if (!lineage_policy::public_enrollment && (!req.key_images.empty() || !req.disclosure_ids.empty())) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Public output and key-image audit queries are disabled; use private human review";
+      return false;
+    }
+    if (req.key_images.size() + req.disclosure_ids.size() > 1000) {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "At most 1000 audit key images per request";
+      return false;
+    }
+    std::vector<crypto::key_image> images;
+    for (const auto& text : req.key_images) {
+      crypto::key_image image;
+      if (!epee::string_tools::hex_to_pod(text, image)) {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = "Invalid audit key image";
+        return false;
+      }
+      images.push_back(image);
+    }
+    std::vector<crypto::hash> disclosures;
+    for (const auto& text : req.disclosure_ids) {
+      crypto::hash id;
+      if (!epee::string_tools::hex_to_pod(text, id)) {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = "Invalid audit disclosure identifier";
+        return false;
+      }
+      disclosures.push_back(id);
+    }
+    try {
+      auto& chain = m_core.get_blockchain_storage();
+      CRITICAL_REGION_LOCAL(chain);
+      res.activation_height = chain.lineage_audit_activation();
+      res.opening_height = chain.lineage_audit_opening_height();
+      res.closing_height = chain.lineage_audit_closing_height();
+      res.candidate_height = chain.get_current_blockchain_height();
+      res.max_output_proofs_per_block = lineage_policy::public_enrollment ? lineage_limits::max_outputs : 0;
+      res.max_enrollment_bytes_per_block = lineage_policy::public_enrollment ? lineage_limits::max_bytes : 0;
+      res.work_items_per_block = lineage_policy::consensus_enforcement ? lineage_limits::work_per_block : 0;
+      if (lineage_policy::public_enrollment) {
+        for (const auto& item : chain.lineage_status(images))
+          res.entries.push_back({item.state, item.completed_height, item.release_height});
+        res.disclosure_heights = chain.lineage_disclosure_heights(disclosures);
+      }
+      res.status = CORE_RPC_STATUS_OK;
+      return true;
+    } catch (const std::exception& error) {
+      error_resp.code = CORE_RPC_ERROR_CODE_INTERNAL_ERROR;
+      error_resp.message = error.what();
+      return false;
+    }
+  }
+
   bool core_rpc_server::get_block_template(const account_public_address &address, const crypto::hash *prev_block, const cryptonote::blobdata &extra_nonce, size_t &reserved_offset, cryptonote::difficulty_type  &difficulty, uint64_t &height, uint64_t &expected_reward, block &b, uint64_t &seed_height, crypto::hash &seed_hash, crypto::hash &next_seed_hash, epee::json_rpc::error &error_resp)
   {
     b = boost::value_initialized<cryptonote::block>();
@@ -1998,7 +2264,7 @@ namespace cryptonote
   bool core_rpc_server::on_getblocktemplate(const COMMAND_RPC_GETBLOCKTEMPLATE::request& req, COMMAND_RPC_GETBLOCKTEMPLATE::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(getblocktemplate);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GETBLOCKTEMPLATE>(invoke_http_mode::JON_RPC, "getblocktemplate", req, res, r))
       return r;
 
@@ -2084,6 +2350,45 @@ namespace cryptonote
     crypto::hash seed_hash, next_seed_hash;
     if (!get_block_template(info.address, req.prev_block.empty() ? NULL : &prev_block, blob_reserve, reserved_offset, wdiff, res.height, res.expected_reward, b, res.seed_height, seed_hash, next_seed_hash, error_resp))
       return false;
+
+    if (!req.audit_disclosure.empty()) {
+      cryptonote::tx_extra_lineage_audit envelope;
+      if (req.reserve_size || !req.extra_nonce.empty() || !req.prev_block.empty() ||
+          req.audit_disclosure.size() > 2 * lineage_limits::max_bytes ||
+          !string_tools::parse_hexstr_to_binbuff(req.audit_disclosure, envelope.data)) {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = "Invalid audit disclosure or incompatible template options";
+        return false;
+      }
+      cryptonote::tx_extra_field field = envelope;
+      const auto encoded = t_serializable_object_to_blob(field);
+      b.miner_tx.extra.insert(b.miner_tx.extra.end(), encoded.begin(), encoded.end());
+      b.miner_tx.invalidate_hashes(); b.invalidate_hashes();
+      std::string reason;
+      if (!m_core.get_blockchain_storage().check_lineage_disclosure(b, reason)) {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = reason;
+        return false;
+      }
+      // The extra proof must not change the reward penalty. Empty templates
+      // always have ample space; busy miners can retry on the following tip.
+      size_t weight = get_transaction_weight(b.miner_tx);
+      for (const auto& hash : b.tx_hashes) {
+        blobdata blob;
+        transaction tx;
+        if (!m_core.get_pool_transaction(hash, blob, relay_category::all) || !parse_and_validate_tx_from_blob(blob, tx)) {
+          error_resp.code = CORE_RPC_ERROR_CODE_CORE_BUSY;
+          error_resp.message = "Template transactions changed; retry";
+          return false;
+        }
+        weight += get_transaction_weight(tx);
+      }
+      if (weight > m_core.get_blockchain_storage().get_current_cumulative_block_weight_limit() / 2) {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = "No unpenalized template space for audit disclosure";
+        return false;
+      }
+    }
 
     res.seed_hash = string_tools::pod_to_hex(seed_hash);
     if (seed_hash != next_seed_hash)
@@ -2185,7 +2490,7 @@ namespace cryptonote
   bool core_rpc_server::on_add_aux_pow(const COMMAND_RPC_ADD_AUX_POW::request& req, COMMAND_RPC_ADD_AUX_POW::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(add_aux_pow);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_ADD_AUX_POW>(invoke_http_mode::JON_RPC, "add_aux_pow", req, res, r))
       return r;
 
@@ -2392,6 +2697,13 @@ namespace cryptonote
       return false;
     }
 
+    if (req.amount_of_blocks > MAX_GENERATE_BLOCKS)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Too many blocks requested";
+      return false;
+    }
+
     COMMAND_RPC_GETBLOCKTEMPLATE::request template_req;
     COMMAND_RPC_GETBLOCKTEMPLATE::response template_res;
     COMMAND_RPC_SUBMITBLOCK::request submit_req;
@@ -2581,7 +2893,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_last_block_header(const COMMAND_RPC_GET_LAST_BLOCK_HEADER::request& req, COMMAND_RPC_GET_LAST_BLOCK_HEADER::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_last_block_header);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_LAST_BLOCK_HEADER>(invoke_http_mode::JON_RPC, "getlastblockheader", req, res, r))
       return r;
 
@@ -2613,7 +2925,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_block_header_by_hash(const COMMAND_RPC_GET_BLOCK_HEADER_BY_HASH::request& req, COMMAND_RPC_GET_BLOCK_HEADER_BY_HASH::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_block_header_by_hash);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BLOCK_HEADER_BY_HASH>(invoke_http_mode::JON_RPC, "getblockheaderbyhash", req, res, r))
       return r;
 
@@ -2624,6 +2936,14 @@ namespace cryptonote
     {
       error_resp.code = CORE_RPC_ERROR_CODE_RESTRICTED;
       error_resp.message = "Too many block headers requested in restricted mode";
+      return false;
+    }
+
+    const size_t requested_headers = req.hashes.size() + (req.hash.empty() ? 0 : 1);
+    if (requested_headers > MAX_BLOCK_HEADERS_REQUEST)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Too many block headers requested";
       return false;
     }
 
@@ -2682,7 +3002,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_block_headers_range(const COMMAND_RPC_GET_BLOCK_HEADERS_RANGE::request& req, COMMAND_RPC_GET_BLOCK_HEADERS_RANGE::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_block_headers_range);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BLOCK_HEADERS_RANGE>(invoke_http_mode::JON_RPC, "getblockheadersrange", req, res, r))
       return r;
 
@@ -2697,6 +3017,12 @@ namespace cryptonote
     if (restricted && req.end_height - req.start_height > RESTRICTED_BLOCK_HEADER_RANGE)
     {
       error_resp.code = CORE_RPC_ERROR_CODE_RESTRICTED;
+      error_resp.message = "Too many block headers requested.";
+      return false;
+    }
+    if (req.end_height - req.start_height + 1 > MAX_BLOCK_HEADERS_REQUEST)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
       error_resp.message = "Too many block headers requested.";
       return false;
     }
@@ -2742,7 +3068,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_block_header_by_height(const COMMAND_RPC_GET_BLOCK_HEADER_BY_HEIGHT::request& req, COMMAND_RPC_GET_BLOCK_HEADER_BY_HEIGHT::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_block_header_by_height);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BLOCK_HEADER_BY_HEIGHT>(invoke_http_mode::JON_RPC, "getblockheaderbyheight", req, res, r))
       return r;
 
@@ -2777,7 +3103,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_block(const COMMAND_RPC_GET_BLOCK::request& req, COMMAND_RPC_GET_BLOCK::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_block);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BLOCK>(invoke_http_mode::JON_RPC, "getblock", req, res, r))
       return r;
 
@@ -2865,7 +3191,7 @@ namespace cryptonote
   bool core_rpc_server::on_hard_fork_info(const COMMAND_RPC_HARD_FORK_INFO::request& req, COMMAND_RPC_HARD_FORK_INFO::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(hard_fork_info);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_HARD_FORK_INFO>(invoke_http_mode::JON_RPC, "hard_fork_info", req, res, r))
       return r;
 
@@ -2957,6 +3283,12 @@ namespace cryptonote
         auto ns_parsed = net::get_ipv4_subnet_address(i->host);
         if (ns_parsed)
         {
+          if (i->ban && !req.allow_local && is_local_management_subnet(*ns_parsed))
+          {
+            error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+            error_resp.message = "Refusing to ban loopback/local subnet without allow_local";
+            return false;
+          }
           if (i->ban)
             m_p2p.block_subnet(*ns_parsed, i->seconds);
           else
@@ -2987,6 +3319,12 @@ namespace cryptonote
         }
         na = epee::net_utils::ipv4_network_address{i->ip, 0};
       }
+      if (i->ban && !req.allow_local && is_local_management_address(na))
+      {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = "Refusing to ban loopback/local address without allow_local";
+        return false;
+      }
       if (i->ban)
         m_p2p.block_host(na, i->seconds);
       else
@@ -3005,6 +3343,12 @@ namespace cryptonote
     std::vector<crypto::hash> txids;
     if (req.txids.empty())
     {
+      if (!req.confirm_all)
+      {
+        error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+        error_resp.message = "Full txpool flush requires confirm_all";
+        return false;
+      }
       std::vector<transaction> pool_txs;
       bool r = m_core.get_pool_transactions(pool_txs, true);
       if (!r)
@@ -3054,19 +3398,26 @@ namespace cryptonote
   bool core_rpc_server::on_get_output_histogram(const COMMAND_RPC_GET_OUTPUT_HISTOGRAM::request& req, COMMAND_RPC_GET_OUTPUT_HISTOGRAM::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_output_histogram);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_OUTPUT_HISTOGRAM>(invoke_http_mode::JON_RPC, "get_output_histogram", req, res, r))
       return r;
 
     const bool restricted = m_restricted && ctx;
-    size_t amounts = req.amounts.size();
-    if (restricted && amounts == 0)
+    std::vector<uint64_t> amounts;
+    if (!normalize_distribution_amounts(req.amounts, amounts))
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Too many amounts requested";
+      return false;
+    }
+
+    if (restricted && amounts.empty())
     {
       res.status = "Restricted RPC will not serve histograms on the whole blockchain. Use your own node.";
       return true;
     }
 
-    uint64_t cost = req.amounts.empty() ? COST_PER_FULL_OUTPUT_HISTOGRAM : (COST_PER_OUTPUT_HISTOGRAM * amounts);
+    uint64_t cost = amounts.empty() ? COST_PER_FULL_OUTPUT_HISTOGRAM : (COST_PER_OUTPUT_HISTOGRAM * amounts.size());
     CHECK_PAYMENT_MIN1(req, res, cost, false);
 
     if (restricted && req.recent_cutoff > 0 && req.recent_cutoff < (uint64_t)time(NULL) - OUTPUT_HISTOGRAM_RECENT_CUTOFF_RESTRICTION)
@@ -3078,7 +3429,7 @@ namespace cryptonote
     std::map<uint64_t, std::tuple<uint64_t, uint64_t, uint64_t>> histogram;
     try
     {
-      histogram = m_core.get_blockchain_storage().get_output_histogram(req.amounts, req.unlocked, req.recent_cutoff, req.min_count);
+      histogram = m_core.get_blockchain_storage().get_output_histogram(amounts, req.unlocked, req.recent_cutoff, req.min_count);
     }
     catch (const std::exception &e)
     {
@@ -3101,7 +3452,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_version(const COMMAND_RPC_GET_VERSION::request& req, COMMAND_RPC_GET_VERSION::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_version);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_VERSION>(invoke_http_mode::JON_RPC, "get_version", req, res, r))
       return r;
 
@@ -3119,7 +3470,7 @@ namespace cryptonote
   {
     RPC_TRACKER(get_coinbase_tx_sum);
     const uint64_t bc_height = m_core.get_current_blockchain_height();
-    if (req.height >= bc_height || req.count > bc_height)
+    if (req.height >= bc_height || req.count > bc_height || req.count > bc_height - req.height)
     {
       res.status = "height or count is too large";
       return true;
@@ -3197,6 +3548,24 @@ namespace cryptonote
     CHECK_CORE_READY();
     PERF_TIMER(on_get_yield_info);
     uint64_t height = m_core.get_current_blockchain_height();
+    if (req.to_height > 0 && req.from_height > req.to_height)
+    {
+      res.status = "Invalid start/end heights";
+      return true;
+    }
+    if (req.include_raw_data)
+    {
+      if (req.from_height == 0 || req.to_height == 0)
+      {
+        res.status = "Raw yield data requests must specify from_height and to_height";
+        return true;
+      }
+      if (req.to_height - req.from_height + 1 > MAX_RAW_YIELD_INFO_BLOCKS)
+      {
+        res.status = "Too many yield data blocks requested";
+        return true;
+      }
+    }
     std::map<uint64_t, yield_block_info> ybi_cache;
     if (!m_core.get_blockchain_storage().get_ybi_cache(ybi_cache)) {
       res.status = "failed to get YBI data from blockchain";
@@ -3249,11 +3618,18 @@ namespace cryptonote
   bool core_rpc_server::on_get_base_fee_estimate(const COMMAND_RPC_GET_BASE_FEE_ESTIMATE::request& req, COMMAND_RPC_GET_BASE_FEE_ESTIMATE::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_base_fee_estimate);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_BASE_FEE_ESTIMATE>(invoke_http_mode::JON_RPC, "get_fee_estimate", req, res, r))
       return r;
 
     CHECK_PAYMENT(req, res, COST_PER_FEE_ESTIMATE);
+
+    if (req.grace_blocks > MAX_FEE_ESTIMATE_GRACE_BLOCKS)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Invalid grace blocks";
+      return false;
+    }
 
     m_core.get_blockchain_storage().get_dynamic_base_fee_estimate_2021_scaling(req.grace_blocks, res.fees);
     res.fee = res.fees[0];
@@ -3298,7 +3674,7 @@ namespace cryptonote
   bool core_rpc_server::on_get_limit(const COMMAND_RPC_GET_LIMIT::request& req, COMMAND_RPC_GET_LIMIT::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(get_limit);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_LIMIT>(invoke_http_mode::JON, "/get_limit", req, res, r))
       return r;
 
@@ -3351,6 +3727,11 @@ namespace cryptonote
   bool core_rpc_server::on_out_peers(const COMMAND_RPC_OUT_PEERS::request& req, COMMAND_RPC_OUT_PEERS::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(out_peers);
+    if (req.set && req.out_peers == 0 && !req.force)
+    {
+      res.status = "Failed";
+      return true;
+    }
     if (req.set)
       m_p2p.change_max_out_public_peers(req.out_peers);
     res.out_peers = m_p2p.get_max_out_public_peers();
@@ -3361,6 +3742,11 @@ namespace cryptonote
   bool core_rpc_server::on_in_peers(const COMMAND_RPC_IN_PEERS::request& req, COMMAND_RPC_IN_PEERS::response& res, const connection_context *ctx)
   {
     RPC_TRACKER(in_peers);
+    if (req.set && req.in_peers == 0 && !req.force)
+    {
+      res.status = "Failed";
+      return true;
+    }
     if (req.set)
       m_p2p.change_max_in_public_peers(req.in_peers);
     res.in_peers = m_p2p.get_max_in_public_peers();
@@ -3394,6 +3780,16 @@ namespace cryptonote
       return true;
     }
 
+    // RPC clients must not be able to turn the daemon into a filesystem-write
+    // primitive. In particular, unrestricted RPC is commonly available on
+    // private exchange and pool networks where a compromised peer service must
+    // not be able to choose a path writable by the daemon account.
+    if (!req.path.empty())
+    {
+      res.status = "Custom update paths are not supported";
+      return true;
+    }
+
     std::string version, hash;
     if (!tools::check_updates(software, buildtag, version, hash))
     {
@@ -3417,22 +3813,20 @@ namespace cryptonote
       return true;
     }
 
-    boost::filesystem::path path;
-    if (req.path.empty())
-    {
-      std::string filename;
-      const char *slash = strrchr(res.auto_uri.c_str(), '/');
-      if (slash)
-        filename = slash + 1;
-      else
-        filename = std::string(software) + "-update-" + version;
-      path = epee::string_tools::get_current_module_folder();
-      path /= filename;
-    }
+    std::string filename;
+    const char *slash = strrchr(res.auto_uri.c_str(), '/');
+    if (slash)
+      filename = slash + 1;
     else
+      filename = std::string(software) + "-update-" + version;
+    if (filename.empty() || filename == "." || filename == ".." ||
+        filename.find('/') != std::string::npos || filename.find('\\') != std::string::npos)
     {
-      path = req.path;
+      res.status = "Invalid update filename";
+      return true;
     }
+    boost::filesystem::path path = epee::string_tools::get_current_module_folder();
+    path /= filename;
 
     crypto::hash file_hash;
     if (!tools::sha256sum(path.string(), file_hash) || (hash != epee::string_tools::pod_to_hex(file_hash)))
@@ -3564,18 +3958,23 @@ namespace cryptonote
   bool core_rpc_server::on_get_txpool_backlog(const COMMAND_RPC_GET_TRANSACTION_POOL_BACKLOG::request& req, COMMAND_RPC_GET_TRANSACTION_POOL_BACKLOG::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_txpool_backlog);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_TRANSACTION_POOL_BACKLOG>(invoke_http_mode::JON_RPC, "get_txpool_backlog", req, res, r))
       return r;
     size_t n_txes = m_core.get_pool_transactions_count();
     CHECK_PAYMENT_MIN1(req, res, COST_PER_TX_POOL_STATS * n_txes, false);
 
+    const bool restricted = m_restricted && ctx;
     if (!m_core.get_txpool_backlog(res.backlog))
     {
       error_resp.code = CORE_RPC_ERROR_CODE_INTERNAL_ERROR;
       error_resp.message = "Failed to get txpool backlog";
       return false;
     }
+
+    if (restricted)
+      for (tx_backlog_entry& entry : res.backlog)
+        entry.time_in_pool = 0;
 
     res.status = CORE_RPC_STATUS_OK;
     return true;
@@ -3584,7 +3983,15 @@ namespace cryptonote
   bool core_rpc_server::on_get_output_distribution(const COMMAND_RPC_GET_OUTPUT_DISTRIBUTION::request& req, COMMAND_RPC_GET_OUTPUT_DISTRIBUTION::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(get_output_distribution);
-    bool r;
+    std::vector<uint64_t> amounts;
+    if (!normalize_distribution_amounts(req.amounts, amounts))
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Too many amounts requested";
+      return false;
+    }
+
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_OUTPUT_DISTRIBUTION>(invoke_http_mode::JON_RPC, "get_output_distribution", req, res, r))
       return r;
 
@@ -3597,7 +4004,7 @@ namespace cryptonote
     }
 
     size_t n_0 = 0, n_non0 = 0;
-    for (uint64_t amount: req.amounts)
+    for (uint64_t amount: amounts)
       if (amount) ++n_non0; else ++n_0;
     CHECK_PAYMENT_MIN1(req, res, n_0 * COST_PER_OUTPUT_DISTRIBUTION_0 + n_non0 * COST_PER_OUTPUT_DISTRIBUTION, false);
 
@@ -3605,7 +4012,7 @@ namespace cryptonote
     {
       // 0 is placeholder for the whole chain
       const uint64_t req_to_height = req.to_height ? req.to_height : (m_core.get_current_blockchain_height() - 1);
-      for (uint64_t amount: req.amounts)
+      for (uint64_t amount: amounts)
       {
         auto data = rpc::RpcHandler::get_output_distribution([this](uint64_t amount, std::string asset_type, uint64_t from, uint64_t to, uint64_t &start_height, std::vector<uint64_t> &distribution, uint64_t &base, uint64_t &num_spendable_global_outs) { 
           return m_core.get_output_distribution(amount, asset_type, from, to, start_height, distribution, base, num_spendable_global_outs); }, amount, req.rct_asset_type, req.from_height, req_to_height, [this](uint64_t height) { return m_core.get_blockchain_storage().get_db().get_block_hash_from_height(height); }, req.cumulative, m_core.get_current_blockchain_height());
@@ -3634,7 +4041,14 @@ namespace cryptonote
   {
     RPC_TRACKER(get_output_distribution_bin);
 
-    bool r;
+    std::vector<uint64_t> amounts;
+    if (!normalize_distribution_amounts(req.amounts, amounts))
+    {
+      res.status = "Too many amounts requested";
+      return false;
+    }
+
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_OUTPUT_DISTRIBUTION>(invoke_http_mode::BIN, "/get_output_distribution.bin", req, res, r))
       return r;
 
@@ -3646,7 +4060,7 @@ namespace cryptonote
     }
 
     size_t n_0 = 0, n_non0 = 0;
-    for (uint64_t amount: req.amounts)
+    for (uint64_t amount: amounts)
       if (amount) ++n_non0; else ++n_0;
     CHECK_PAYMENT_MIN1(req, res, n_0 * COST_PER_OUTPUT_DISTRIBUTION_0 + n_non0 * COST_PER_OUTPUT_DISTRIBUTION, false);
 
@@ -3661,7 +4075,7 @@ namespace cryptonote
     {
       // 0 is placeholder for the whole chain
       const uint64_t req_to_height = req.to_height ? req.to_height : (m_core.get_current_blockchain_height() - 1);
-      for (uint64_t amount: req.amounts)
+      for (uint64_t amount: amounts)
       {
         auto data = rpc::RpcHandler::get_output_distribution([this](uint64_t amount, std::string asset_type, uint64_t from, uint64_t to, uint64_t &start_height, std::vector<uint64_t> &distribution, uint64_t &base, uint64_t &num_spendable_global_outs) { 
           return m_core.get_output_distribution(amount, asset_type, from, to, start_height, distribution, base, num_spendable_global_outs); }, amount, req.rct_asset_type, req.from_height, req_to_height, [this](uint64_t height) { return m_core.get_blockchain_storage().get_db().get_block_hash_from_height(height); }, req.cumulative, m_core.get_current_blockchain_height());
@@ -3713,7 +4127,7 @@ namespace cryptonote
   {
     RPC_TRACKER(rpc_access_info);
 
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_ACCESS_INFO>(invoke_http_mode::JON_RPC, "rpc_access_info", req, res, r))
       return r;
 
@@ -3784,7 +4198,7 @@ namespace cryptonote
   bool core_rpc_server::on_rpc_access_submit_nonce(const COMMAND_RPC_ACCESS_SUBMIT_NONCE::request& req, COMMAND_RPC_ACCESS_SUBMIT_NONCE::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
   {
     RPC_TRACKER(rpc_access_submit_nonce);
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_ACCESS_SUBMIT_NONCE>(invoke_http_mode::JON_RPC, "rpc_access_submit_nonce", req, res, r))
       return r;
 
@@ -3843,7 +4257,7 @@ namespace cryptonote
   {
     RPC_TRACKER(rpc_access_pay);
 
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_ACCESS_PAY>(invoke_http_mode::JON_RPC, "rpc_access_pay", req, res, r))
       return r;
 
@@ -3902,7 +4316,7 @@ namespace cryptonote
   {
     RPC_TRACKER(rpc_access_data);
 
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_ACCESS_DATA>(invoke_http_mode::JON_RPC, "rpc_access_data", req, res, r))
       return r;
 
@@ -3931,7 +4345,7 @@ namespace cryptonote
   {
     RPC_TRACKER(rpc_access_account);
 
-    bool r;
+    bool r = false;
     if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_ACCESS_ACCOUNT>(invoke_http_mode::JON_RPC, "rpc_access_account", req, res, r))
       return r;
 
@@ -3954,6 +4368,91 @@ namespace cryptonote
 
     res.status = CORE_RPC_STATUS_OK;
     return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
+  namespace
+  {
+    template<typename T> bool salchat_hex_pod(const std::string& text, T& out)
+    { return text.size() == 2 * sizeof(T) && epee::string_tools::hex_to_pod(text, out); }
+    bool salchat_from_rpc(const salchat_rpc_envelope& in, salchat_p2p_envelope& out)
+    {
+      if (in.ciphertext.empty() || in.ciphertext.size() > 2 * SALCHAT_MAX_CIPHERTEXT_BYTES || (in.ciphertext.size() & 1))
+        return false;
+      out.protocol_version=in.protocol_version; out.created_at=in.created_at; out.expires_at=in.expires_at;
+      out.created_height=in.created_height; out.expires_height=in.expires_height;
+      out.hop_count=in.hop_count; out.hop_limit=in.hop_limit;
+      return salchat_hex_pod(in.message_id,out.message_id) && salchat_hex_pod(in.recipient_tag,out.recipient_tag) &&
+        salchat_hex_pod(in.ciphertext_hash,out.ciphertext_hash) && salchat_hex_pod(in.ack_token_hash,out.ack_token_hash) &&
+        salchat_hex_pod(in.ephemeral_public_key,out.ephemeral_public_key) &&
+        salchat_hex_pod(in.nonce,out.nonce) && epee::string_tools::parse_hexstr_to_binbuff(in.ciphertext,out.ciphertext) &&
+        salchat_hex_pod(in.sender_signing_public_key,out.sender_signing_public_key) && salchat_hex_pod(in.sender_signature,out.sender_signature);
+    }
+    salchat_rpc_envelope salchat_to_rpc(const salchat_p2p_envelope& in)
+    {
+      salchat_rpc_envelope out{};
+      out.protocol_version=in.protocol_version; out.created_at=in.created_at; out.expires_at=in.expires_at; out.hop_count=in.hop_count; out.hop_limit=in.hop_limit;
+      out.created_height=in.created_height; out.expires_height=in.expires_height;
+      out.message_id=epee::string_tools::pod_to_hex(in.message_id); out.recipient_tag=epee::string_tools::pod_to_hex(in.recipient_tag);
+      out.ciphertext_hash=epee::string_tools::pod_to_hex(in.ciphertext_hash); out.ack_token_hash=epee::string_tools::pod_to_hex(in.ack_token_hash);
+      out.ephemeral_public_key=epee::string_tools::pod_to_hex(in.ephemeral_public_key);
+      out.nonce=epee::string_tools::pod_to_hex(in.nonce); out.ciphertext=epee::string_tools::buff_to_hex_nodelimer(in.ciphertext);
+      out.sender_signing_public_key=epee::string_tools::pod_to_hex(in.sender_signing_public_key);
+      out.sender_signature=epee::string_tools::pod_to_hex(in.sender_signature); return out;
+    }
+  }
+  bool core_rpc_server::on_salchat_submit(const COMMAND_RPC_SALCHAT_SUBMIT::request& req, COMMAND_RPC_SALCHAT_SUBMIT::response& res, epee::json_rpc::error& error, const connection_context* ctx)
+  {
+    salchat_p2p_envelope envelope;
+    if (!salchat_from_rpc(req.envelope, envelope)) { error.code=CORE_RPC_ERROR_CODE_WRONG_PARAM; error.message="Malformed Salchat hex field"; return false; }
+    epee::byte_slice wire;
+    if (!epee::serialization::store_t_to_binary(envelope,wire)) { error.code=CORE_RPC_ERROR_CODE_WRONG_PARAM; error.message="Malformed Salchat envelope"; return false; }
+    const std::string source=ctx ? ctx->m_remote_address.host_str() : "internal";
+    if (!m_p2p.get_payload_object().allow_salchat_rpc_request(source,wire.size()))
+    { res.accepted=false; res.reason="Salchat RPC rate limit exceeded"; res.status=CORE_RPC_STATUS_BUSY; return true; }
+    std::string reason; const auto result=m_p2p.get_payload_object().submit_salchat_envelope(envelope, reason);
+    res.accepted=result==salchat_result::accepted; res.reason=reason; res.status=res.accepted?CORE_RPC_STATUS_OK:"REJECTED"; return true;
+  }
+  bool core_rpc_server::on_salchat_poll(const COMMAND_RPC_SALCHAT_POLL::request& req, COMMAND_RPC_SALCHAT_POLL::response& res, epee::json_rpc::error& error, const connection_context* ctx)
+  {
+    std::vector<crypto::hash> tags;
+    if (req.recipient_tags.empty() || req.recipient_tags.size()>SALCHAT_MAX_POLL_TAGS || req.limit==0 || req.limit>100)
+    { error.code=CORE_RPC_ERROR_CODE_WRONG_PARAM; error.message="Salchat poll requires 1-" + std::to_string(SALCHAT_MAX_POLL_TAGS) + " recipient tags and a limit of 1-100"; return false; }
+    for (const auto& text:req.recipient_tags) { crypto::hash tag; if (!salchat_hex_pod(text,tag)) { error.code=CORE_RPC_ERROR_CODE_WRONG_PARAM; error.message="Malformed recipient tag"; return false; } tags.push_back(tag); }
+    const std::string source=ctx ? ctx->m_remote_address.host_str() : "internal";
+    if (!m_p2p.get_payload_object().allow_salchat_rpc_request(source,1+tags.size()*sizeof(crypto::hash)))
+    { res.status=CORE_RPC_STATUS_BUSY; return true; }
+    for (const auto& e:m_p2p.get_payload_object().poll_salchat_envelopes(tags,req.limit))
+    {
+      // Hex encoding approximately doubles ciphertext bytes. Include a fixed
+      // allowance for the other hex fields and JSON names so tiny poll
+      // requests cannot amplify into unmetered multi-megabyte responses.
+      const std::size_t response_bytes=2*e.ciphertext.size()+1024;
+      if (!m_p2p.get_payload_object().allow_salchat_rpc_response(source,response_bytes))
+      {
+        // Preserve an already-metered partial batch.  Returning an empty
+        // status here would make the wallet discard those safe envelopes.
+        res.status=res.envelopes.empty()?CORE_RPC_STATUS_BUSY:CORE_RPC_STATUS_OK;
+        return true;
+      }
+      res.envelopes.push_back(salchat_to_rpc(e));
+    }
+    res.status=CORE_RPC_STATUS_OK; return true;
+  }
+  bool core_rpc_server::on_salchat_ack(const COMMAND_RPC_SALCHAT_ACK::request& req, COMMAND_RPC_SALCHAT_ACK::response& res, epee::json_rpc::error& error, const connection_context* ctx)
+  {
+    crypto::hash id, ack_token;
+    if (!salchat_hex_pod(req.message_id,id) || !salchat_hex_pod(req.ack_token,ack_token))
+    { error.code=CORE_RPC_ERROR_CODE_WRONG_PARAM; error.message="Malformed message id or acknowledgement token"; return false; }
+    const std::string source=ctx ? ctx->m_remote_address.host_str() : "internal";
+    if (!m_p2p.get_payload_object().allow_salchat_rpc_request(source,sizeof(id)+sizeof(ack_token)))
+    { res.removed=false; res.status=CORE_RPC_STATUS_BUSY; return true; }
+    res.removed=m_p2p.get_payload_object().ack_salchat_envelope(id,ack_token); res.status=CORE_RPC_STATUS_OK; return true;
+  }
+  bool core_rpc_server::on_salchat_status(const COMMAND_RPC_SALCHAT_STATUS::request&, COMMAND_RPC_SALCHAT_STATUS::response& res, epee::json_rpc::error&, const connection_context*)
+  {
+    const auto& protocol=m_p2p.get_payload_object(); const auto s=protocol.get_salchat_statistics();
+    res.enabled=protocol.salchat_enabled(); res.accepted=s.accepted; res.duplicates=s.duplicates; res.rejected=s.rejected;
+    res.evicted=s.evicted; res.cached_messages=s.cached_messages; res.cached_bytes=s.cached_bytes; res.status=CORE_RPC_STATUS_OK; return true;
   }
   //------------------------------------------------------------------------------------------------------------------------------
   const command_line::arg_descriptor<std::string, false, true, 2> core_rpc_server::arg_rpc_bind_port = {

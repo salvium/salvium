@@ -32,11 +32,15 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 set(wallet_sources
   wallet2.cpp
+  pending_tx_validation.cpp
   wallet_args.cpp
   ringdb.cpp
   node_rpc_proxy.cpp
   message_store.cpp
   message_transporter.cpp
+  scanning_tools.cpp
+  salchat_protocol.cpp
+  salchat_service.cpp
   wallet_rpc_payments.cpp
   tx_builder.cpp
 )
@@ -55,6 +59,7 @@ target_link_libraries(wallet
     carrot_impl
     common
     cryptonote_core
+    cryptonote_protocol
     mnemonics
     device_trezor
     net
@@ -107,3 +112,12 @@ if(NOT IOS)
 endif()
 
 add_subdirectory(api)
+
+if(SALVIUM_BUILD_LINEAGE_TESTS)
+  monero_add_minimal_executable(wallet_yield_tests ../../tests/unit_tests/wallet_yield.cpp
+    ../../tests/gtest/src/gtest-all.cc ../../tests/gtest/src/gtest_main.cc)
+  target_include_directories(wallet_yield_tests SYSTEM PRIVATE ../../tests/gtest/include ../../tests/gtest)
+  target_link_libraries(wallet_yield_tests PRIVATE ${CMAKE_THREAD_LIBS_INIT})
+  monero_add_minimal_executable(wallet_audit_inventory_tests ../../tests/unit_tests/wallet_audit_inventory.cpp)
+  target_link_libraries(wallet_audit_inventory_tests PRIVATE wallet ${CMAKE_THREAD_LIBS_INIT} ${EXTRA_LIBRARIES})
+endif()
