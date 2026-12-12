@@ -27,6 +27,11 @@
 # THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ANDROID_STANDALONE_TOOLCHAIN_PATH ?= /usr/local/toolchain
+CMAKE_ARGS ?=
+PINNED_DEPENDS_HOST ?= $(shell contrib/depends/config.guess)
+PINNED_SECURITY_PREFIX ?= $(CURDIR)/build/pinned-deps/$(PINNED_DEPENDS_HOST)/security
+UNBOUND_PINNED_ARCHIVE = $(shell $(MAKE) -s -C contrib/depends HOST=$(PINNED_DEPENDS_HOST) print-unbound_cached)
+OPENSSL_PINNED_ARCHIVE = $(shell $(MAKE) -s -C contrib/depends HOST=$(PINNED_DEPENDS_HOST) print-openssl_cached)
 
 ifneq ($(filter MINGW% MSYS%,$(shell uname -s)),)
   NATIVE_CMAKE_GENERATOR := -G "MSYS Makefiles"
@@ -108,9 +113,16 @@ release-all:
 	mkdir -p $(builddir)/release
 	cd $(builddir)/release && cmake -D BUILD_TESTS=ON -D CMAKE_BUILD_TYPE=Release $(topdir) && $(MAKE)
 
-release-static:
+pinned-security-deps:
+	$(MAKE) -C contrib/depends HOST=$(PINNED_DEPENDS_HOST) unbound_cached
+	cmake -E remove_directory "$(PINNED_SECURITY_PREFIX)"
+	cmake -E make_directory "$(PINNED_SECURITY_PREFIX)"
+	tar -xf "$(OPENSSL_PINNED_ARCHIVE)" -C "$(PINNED_SECURITY_PREFIX)"
+	tar -xf "$(UNBOUND_PINNED_ARCHIVE)" -C "$(PINNED_SECURITY_PREFIX)"
+
+release-static: pinned-security-deps
 	mkdir -p $(builddir)/release
-	cd $(builddir)/release && cmake $(NATIVE_CMAKE_GENERATOR) -D STATIC=ON -D BUILD_64=ON -D CMAKE_BUILD_TYPE=Release $(topdir) && $(MAKE)
+	cd $(builddir)/release && cmake $(NATIVE_CMAKE_GENERATOR) $(CMAKE_ARGS) -D OPENSSL_ROOT_DIR="$(PINNED_SECURITY_PREFIX)" -D OPENSSL_USE_STATIC_LIBS=TRUE -D UNBOUND_ROOT="$(PINNED_SECURITY_PREFIX)" -D STATIC=ON -D BUILD_64=ON -D CMAKE_BUILD_TYPE=Release $(topdir) && $(MAKE)
 
 coverage:
 	mkdir -p $(builddir)/debug
@@ -183,4 +195,4 @@ clean-all:
 tags:
 	ctags -R --sort=1 --c++-kinds=+p --fields=+iaS --extra=+q --language-force=C++ src contrib tests/gtest
 
-.PHONY: all cmake-debug debug debug-test debug-all cmake-release release release-test release-all clean tags
+.PHONY: all cmake-debug debug debug-test debug-all cmake-release release release-test release-all pinned-security-deps release-static clean tags

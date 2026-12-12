@@ -1,8 +1,8 @@
 package=openssl
-$(package)_version=4.0.1
+$(package)_version=4.0.4
 $(package)_download_path=https://www.openssl.org/source
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
-$(package)_sha256_hash=2db3f3a0d6ea4b59e1f094ace2c8cd536dffb87cdc39084c5afa1e6f7f37dd09
+$(package)_sha256_hash=88224ea8adb1e1802465e2c9095decc7ab8b44b55b9bcf734745bfc2acfa4cd2
 $(package)_patches=installvars-no-debug-output.patch
 
 # The bundled ranlib in Android NDK 18b inserts timestamps by default.
