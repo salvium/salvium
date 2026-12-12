@@ -91,11 +91,13 @@ static bool expand_tx_and_ver_rct_non_sem(transaction& tx, const rct::ctkeyM& mi
     }
 
     // Mix ring data is now known to be correctly incorporated into the RCT sig inside tx.
-    return rct::verRctNonSemanticsSimple(rv, tx.type);
+    const bool enforce_spend_authority = hf_version >= HF_VERSION_AUDIT_RECONCILIATION;
+    return rct::verRctNonSemanticsSimple(rv, tx.type, enforce_spend_authority);
 }
 
 // Create a unique identifier for pair of tx blob + mix ring
-static crypto::hash calc_tx_mixring_hash(const transaction& tx, const rct::ctkeyM& mix_ring)
+static crypto::hash calc_tx_mixring_hash(const transaction& tx, const rct::ctkeyM& mix_ring,
+    const bool enforce_spend_authority)
 {
     std::stringstream ss;
 
@@ -105,6 +107,9 @@ static crypto::hash calc_tx_mixring_hash(const transaction& tx, const rct::ctkey
     // Then add TX hash
     const crypto::hash tx_hash = get_transaction_hash(tx);
     ss.write(tx_hash.data, sizeof(crypto::hash));
+
+    // A pre-fork cache success must never satisfy post-fork verification.
+    ss.put(enforce_spend_authority ? '\1' : '\0');
 
     // Then serialize mix ring
     binary_archive<true> ar(ss);
@@ -228,7 +233,8 @@ bool ver_rct_non_semantics_simple_cached
     }
 
     // Generate unique hash for tx+mix_ring pair
-    const crypto::hash tx_mixring_hash = calc_tx_mixring_hash(tx, mix_ring);
+    const bool enforce_spend_authority = hf_version >= HF_VERSION_AUDIT_RECONCILIATION;
+    const crypto::hash tx_mixring_hash = calc_tx_mixring_hash(tx, mix_ring, enforce_spend_authority);
 
     // Search cache for successful verification of same TX + mix ring combination
     if (cache.has(tx_mixring_hash))

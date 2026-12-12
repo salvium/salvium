@@ -463,7 +463,7 @@ elseif(CMAKE_SYSTEM_NAME MATCHES ".*BSDI.*")
   set(BSDI TRUE)
 endif()
 
-include_directories(external/rapidjson/include external/easylogging++ src contrib/epee/include external external/supercop/include external/mx25519/include)
+include_directories(external/rapidjson/include external/easylogging++ src contrib/epee/include external external/miniupnp/miniupnpc/include external/supercop/include external/mx25519/include)
 
 if(APPLE)
   cmake_policy(SET CMP0042 NEW)
@@ -1166,6 +1166,14 @@ elseif(NOT MSVC AND NOT DEPENDS)
   find_library(RT rt)
   find_library(Z z)
   set(EXTRA_LIBRARIES ${RT} ${Z})
+  if(STATIC)
+    # OpenSSL 3.6 static archives use zstd but FindOpenSSL does not expose
+    # that transitive dependency. Keep it after libcrypto in final link lines.
+    find_library(ZSTD_LIBRARY zstd)
+    if(ZSTD_LIBRARY)
+      list(APPEND EXTRA_LIBRARIES ${ZSTD_LIBRARY})
+    endif()
+  endif()
 endif()
 
 list(APPEND EXTRA_LIBRARIES ${CMAKE_DL_LIBS})

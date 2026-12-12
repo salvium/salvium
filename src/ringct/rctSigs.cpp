@@ -1441,6 +1441,15 @@ namespace rct {
         // All checks passed
         return true;
     }
+
+    bool SAProof_VerOutputs(const zk_proof &proof, const ctkeyV &outputs) {
+        for (const ctkey &output : outputs) {
+            if (SAProof_Ver(proof, output.dest)) {
+                return true;
+            }
+        }
+        return false;
+    }
   
     //RingCT protocol
     //genRct: 
@@ -2111,7 +2120,8 @@ namespace rct {
 
     //ver RingCT simple
     //assumes only post-rct style inputs (at least for max anonymity)
-    bool verRctNonSemanticsSimple(const rctSig & rv, const cryptonote::transaction_type tx_type) {
+    bool verRctNonSemanticsSimple(const rctSig & rv, const cryptonote::transaction_type tx_type,
+        const bool enforce_spend_authority) {
       try
       {
         PERF_TIMER(verRctNonSemanticsSimple);
@@ -2125,6 +2135,27 @@ namespace rct {
           CHECK_AND_ASSERT_MES(rv.p.pseudoOuts.size() == rv.mixRing.size(), false, "Mismatched sizes of rv.p.pseudoOuts and mixRing");
         else
           CHECK_AND_ASSERT_MES(rv.pseudoOuts.size() == rv.mixRing.size(), false, "Mismatched sizes of rv.pseudoOuts and mixRing");
+
+        // This public verifier also receives partially reconstructed records.
+        // Establish all indexed dimensions before serialization or worker tasks,
+        // independently of whether the caller already ran semantic checks.
+        CHECK_AND_ASSERT_MES(!rv.mixRing.empty(), false, "Empty input rings");
+        CHECK_AND_ASSERT_MES(rv.outPk.size() == rv.ecdhInfo.size(), false, "Mismatched output dimensions");
+        if (is_rct_tclsag(rv.type))
+        {
+          CHECK_AND_ASSERT_MES(rv.p.TCLSAGs.size() == rv.mixRing.size(), false, "Mismatched TCLSAG dimensions");
+          CHECK_AND_ASSERT_MES(rv.p.CLSAGs.empty() && rv.p.MGs.empty(), false, "Unexpected signature family");
+        }
+        else if (is_rct_clsag(rv.type))
+        {
+          CHECK_AND_ASSERT_MES(rv.p.CLSAGs.size() == rv.mixRing.size(), false, "Mismatched CLSAG dimensions");
+          CHECK_AND_ASSERT_MES(rv.p.TCLSAGs.empty() && rv.p.MGs.empty(), false, "Unexpected signature family");
+        }
+        else
+        {
+          CHECK_AND_ASSERT_MES(rv.p.MGs.size() == rv.mixRing.size(), false, "Mismatched MLSAG dimensions");
+          CHECK_AND_ASSERT_MES(rv.p.TCLSAGs.empty() && rv.p.CLSAGs.empty(), false, "Unexpected signature family");
+        }
 
         const size_t threads = std::max(rv.outPk.size(), rv.mixRing.size());
 
@@ -2159,8 +2190,14 @@ namespace rct {
         }
 
         bool audit = (tx_type == cryptonote::transaction_type::AUDIT && rv.type == RCTTypeSalviumZero);
+        if (enforce_spend_authority && tx_type == cryptonote::transaction_type::TRANSFER && rv.type == RCTTypeSalviumOne) {
+          CHECK_AND_ASSERT_THROW_MES(
+              !rv.outPk.empty() && SAProof_VerOutputs(rv.salvium_data.sa_proof, rv.outPk),
+              "SAProof_Ver() failed for every transaction output");
+        }
         if (audit) {
           // Validate the Salvium audit data
+          CHECK_AND_ASSERT_THROW_MES(!rv.outPk.empty(), "Missing audit change output");
           CHECK_AND_ASSERT_THROW_MES(PRProof_Ver(rv.outPk[0].mask, rv.salvium_data.cz_proof), "PRProof_Ver() failed on change proof");
           CHECK_AND_ASSERT_THROW_MES(pseudoOuts.size() == rv.salvium_data.input_verification_data.size(), "incorrect number of input verification datasets");
           CHECK_AND_ASSERT_THROW_MES(rv.salvium_data.spend_pubkey != crypto::null_pkey, "Invalid spend pubkey provided in audit data");

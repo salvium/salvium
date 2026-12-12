@@ -73,6 +73,10 @@ void tree_hash(const char (*hashes)[HASH_SIZE], size_t count, char *root_hash) {
 // exploitation on normal platforms, how ever we strongly recommend the following fix because it removes
 // mistake in mathematical formula.
 
+  if (count == 0) {
+    memset(root_hash, 0, HASH_SIZE);
+    return;
+  }
   assert(count > 0);
   if (count == 1) {
     memcpy(root_hash, hashes, HASH_SIZE);

@@ -84,8 +84,11 @@ namespace cryptonote
 
   boost::optional<crypto::hash> cryptonote_connection_context::get_expected_hash(const uint64_t height) const
   {
+    if (height < m_expected_heights_start)
+      return boost::none;
+
     const auto difference = height - m_expected_heights_start;
-    if (height < m_expected_heights_start || m_expected_heights.size() < difference)
+    if (difference >= m_expected_heights.size())
       return boost::none;
     return m_expected_heights[difference];
   }

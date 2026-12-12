@@ -300,9 +300,9 @@ namespace nodetool
 
   private:
     const std::vector<std::string> m_seed_nodes_list =
-    { "seed01.salvium.io"
-    , "seed02.salvium.io"
-    , "seed03.salvium.io"
+    { "seed1.salvium.network"
+    , "seed2.salvium.network"
+    , "seed3.salvium.network"
     };
 
     bool islimitup=false;

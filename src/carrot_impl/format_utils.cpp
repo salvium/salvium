@@ -379,8 +379,17 @@ bool try_load_carrot_enote_from_transaction_v1(const cryptonote::transaction &tx
 
     //D_e
     enote_out.enote_ephemeral_pubkey = enote_ephemeral_pubkeys[ephemeral_pubkey_index];
+
+    // Public inline return metadata is absent on some transaction kinds.
+    // Always initialize it, including when this output object is reused.
+    enote_out.return_enc = {};
+    if (local_output_index < tx.return_address_list.size())
+        memcpy(enote_out.return_enc.bytes, tx.return_address_list[local_output_index].data,
+            sizeof(enote_out.return_enc.bytes));
     
     // save all output keys in order to calculate Kr values.
+    enote_out.tx_output_keys.clear();
+    enote_out.tx_output_keys.reserve(tx.vout.size());
     for (const auto& out: tx.vout) {
         const cryptonote::txout_to_carrot_v1 * const carrot_out = boost::strict_get<cryptonote::txout_to_carrot_v1>(&out.target);
         if (carrot_out) {

@@ -98,6 +98,16 @@
 #define BLOCK_REWARD_TREASURY_PCT                       25  // to treasury, 21600-block unlock
 #define BLOCK_REWARD_STAKER_PCT                         20  // to stakers via yield
 
+// HF14 block reward split. The miner receives the rounding remainder so the
+// complete reward is conserved without an ordinary treasury allocation.
+#define BLOCK_REWARD_HF14_MINER_PCT                     80
+#define BLOCK_REWARD_HF14_STAKER_PCT                    20
+#define BLOCK_REWARD_HF14_TREASURY_PCT                  0
+
+#if BLOCK_REWARD_HF14_MINER_PCT + BLOCK_REWARD_HF14_STAKER_PCT + BLOCK_REWARD_HF14_TREASURY_PCT != 100
+#error "HF14 block reward percentages must total 100"
+#endif
+
 #define DIFFICULTY_TARGET_V2                            120  // seconds
 #define DIFFICULTY_TARGET_V1                            60  // seconds - before first fork
 #define DIFFICULTY_WINDOW_V2                            70 // blocks
@@ -255,6 +265,8 @@
 #define HF_VERSION_REJECT_CLEARTEXT_AMOUNTS     12
 #define HF_VERSION_REJECT_POISONED_REFS         13
 #define HF_VERSION_REALIGN_RCT_INDEX            13
+#define HF_VERSION_AUDIT_RECONCILIATION         14
+#define HF14_MAINNET_HEIGHT                     ((uint64_t)645000)
 
 #define HF_VERSION_REQUIRE_VIEW_TAGS            255
 #define HF_VERSION_ENABLE_CONVERT               255
@@ -329,6 +341,7 @@ namespace config
   const uint64_t TREASURY_SAL1_MINT_PERIOD = 30*24*30; // 1 month of blocks
 
   std::string const TREASURY_ADDRESS_CARROT = "SC11ksHLFhy7H1yMk9bUZvADG1Z9ZkR1T5QMknm3RbGBbgdPkyanB2WBb5TER3MsiwJC5BnyoiYs2DBcvAfAm6JQ537iNKdtvm";
+  std::string const TREASURY_ADDRESS_CARROT_HF14 = "SC11X2JNKfs9BS9oBzZmL22FMqvEUFe4f6W1RXp5Y6iqfEyWdXXPYtoKZhYJcLVtuTfX472APDnsYequTWiHm1Zj7P2fPu4NoK";
   std::string const TREASURY_ADDRESS = "SaLvdZR6w1A21sf2Wh6jYEh1wzY4GSbT7RX6FjyPsnLsffWLrzFQeXUXJcmBLRWDzZC2YXeYe5t7qKsnrg9FpmxmEcxPHsEYfqA";
 
   // treasury payout {tx-key, output-key, anchor_enc, view_tag} tuples
@@ -614,4 +627,11 @@ namespace cryptonote
       default: throw std::runtime_error("Invalid network type");
     }
   };
+
+  inline const std::string& get_treasury_address_carrot(network_type nettype, uint64_t height)
+  {
+    if ((nettype == MAINNET || nettype == FAKECHAIN) && height >= HF14_MAINNET_HEIGHT)
+      return ::config::TREASURY_ADDRESS_CARROT_HF14;
+    return get_config(nettype).TREASURY_ADDRESS_CARROT;
+  }
 }

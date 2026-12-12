@@ -760,6 +760,12 @@ namespace cryptonote::txrules
     // HF13 (REJECT_POISONED_REFS) does not change tx type/version rules.
     // The poisoned reference check is enforced via check_tx_inputs_consensus().
   }
+
+  static void apply_hf_14(hf_rules& hf)
+  {
+    hf.hf_version = HF_VERSION_AUDIT_RECONCILIATION;
+    // HF14 keeps the HF13 transaction rules, including normal staking.
+  }
   
   const hf_rules& rules_for_hf(uint8_t hf_version)
   {
@@ -815,6 +821,12 @@ namespace cryptonote::txrules
       hf_rules hf13 = m[12];
       apply_hf_13(hf13);
       m[13] = hf13;
+
+      // HF14 adds consensus hardening outside the transaction-local rule table
+      // and otherwise retains HF13 transaction rules.
+      hf_rules hf14 = m[13];
+      apply_hf_14(hf14);
+      m[HF_VERSION_AUDIT_RECONCILIATION] = hf14;
 
       return m;
     }();
