@@ -8,6 +8,7 @@ $(package)_patches=missing_win_include.patch
 
 define $(package)_set_vars
   $(package)_build_jobs=$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+  $(package)_cflags_mingw32+=-D_WIN32_WINNT=0x0600
   $(package)_config_opts=-S . -B build
   $(package)_config_opts+=-DCMAKE_INSTALL_PREFIX=$(host_prefix)
   $(package)_config_opts+=-DCMAKE_BUILD_TYPE=Release
