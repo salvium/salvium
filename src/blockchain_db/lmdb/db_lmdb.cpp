@@ -7776,6 +7776,7 @@ void BlockchainLMDB::realign_rct_index()
     MDB_cursor *c_amounts;
     if ((result = mdb_cursor_open(txn, m_output_amounts, &c_amounts)))
       throw0(DB_ERROR(lmdb_error("Failed to open a cursor for output_amounts: ", result).c_str()));
+    std::unique_ptr<MDB_cursor, decltype(&mdb_cursor_close)> amounts_cursor(c_amounts, &mdb_cursor_close);
     const uint64_t amount0 = 0;
     MDB_val_copy<uint64_t> k0(amount0);
     MDB_val v0;
@@ -7792,6 +7793,7 @@ void BlockchainLMDB::realign_rct_index()
     }
     else if (result != MDB_NOTFOUND)
       throw0(DB_ERROR(lmdb_error("Failed to scan output_amounts: ", result).c_str()));
+    amounts_cursor.reset();
     txn.commit();
   }
   MGINFO_YELLOW("realign: read " << rct_outs.size() << " rct outputs");

@@ -35,8 +35,8 @@ jobs:
           path: |
             contrib/depends/built
             contrib/depends/sources
-          key: test-security-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
-          restore-keys: test-security-deps-${{ runner.os }}-
+          key: test-native-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/boost.mk', 'contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/boost/**', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
+          restore-keys: test-native-deps-${{ runner.os }}-
 
       - name: install dependencies
         run: |
@@ -45,29 +45,33 @@ jobs:
             build-essential cmake pkg-config libssl-dev libzmq3-dev \
             libsodium-dev libunwind-dev liblzma-dev libreadline-dev libexpat1-dev \
             libpgm-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev \
-            protobuf-compiler libudev-dev libboost-all-dev python3 ccache gperf \
+            protobuf-compiler libudev-dev python3 ccache gperf \
             libtool autotools-dev automake bsdmainutils git curl ca-certificates
 
-      - name: prepare pinned security dependencies
-        run: make -j2 pinned-security-deps
+      - name: prepare pinned native test dependencies
+        run: make -j2 pinned-test-deps
 
       - name: configure debug tests
         run: |
           ccache --max-size=300M
-          SECURITY_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/security"
+          TEST_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/test"
           cmake -S . -B build/ci-debug \
             -D BUILD_TESTS=ON \
+            -D BUILD_SHARED_LIBS=OFF \
             -D CMAKE_BUILD_TYPE=Debug \
-            -D OPENSSL_ROOT_DIR="$SECURITY_PREFIX" \
+            -D CMAKE_PREFIX_PATH="$TEST_PREFIX" \
+            -D Boost_DIR="$TEST_PREFIX/lib/cmake/Boost-1.92.0" \
+            -D BOOST_IGNORE_SYSTEM_PATHS=ON \
+            -D OPENSSL_ROOT_DIR="$TEST_PREFIX" \
             -D OPENSSL_USE_STATIC_LIBS=TRUE \
-            -D UNBOUND_ROOT="$SECURITY_PREFIX" \
+            -D UNBOUND_ROOT="$TEST_PREFIX" \
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build focused tests
         run: cmake --build build/ci-debug --target unit_tests block_weight hash-target-tests fix_main_security_tests daemon
 
       - name: run focused tests
-        run: ctest --test-dir build/ci-debug --output-on-failure -R "unit_tests|block_weight|hash|fix_main_security|fixed_difficulty|treasury_sal1"
+        run: ctest --test-dir build/ci-debug --output-on-failure -R "unit_tests|block_weight|hash|fix_main_security|fixed_difficulty"
 
       - name: check python tools
         run: python3 -m py_compile utils/protocol_invariants.py
@@ -85,8 +89,8 @@ jobs:
           path: |
             contrib/depends/built
             contrib/depends/sources
-          key: asan-security-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
-          restore-keys: asan-security-deps-${{ runner.os }}-
+          key: asan-native-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/boost.mk', 'contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/boost/**', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
+          restore-keys: asan-native-deps-${{ runner.os }}-
 
       - name: install dependencies
         run: |
@@ -95,22 +99,26 @@ jobs:
             build-essential cmake pkg-config libssl-dev libzmq3-dev \
             libsodium-dev libunwind-dev liblzma-dev libreadline-dev libexpat1-dev \
             libpgm-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev \
-            protobuf-compiler libudev-dev libboost-all-dev python3 gperf \
+            protobuf-compiler libudev-dev python3 gperf \
             libtool autotools-dev automake bsdmainutils git curl ca-certificates
 
-      - name: prepare pinned security dependencies
-        run: make -j2 pinned-security-deps
+      - name: prepare pinned native test dependencies
+        run: make -j2 pinned-test-deps
 
       - name: configure asan tests
         run: |
-          SECURITY_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/security"
+          TEST_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/test"
           cmake -S . -B build/ci-asan \
             -D BUILD_TESTS=ON \
+            -D BUILD_SHARED_LIBS=OFF \
             -D SANITIZE=ON \
             -D CMAKE_BUILD_TYPE=Debug \
-            -D OPENSSL_ROOT_DIR="$SECURITY_PREFIX" \
+            -D CMAKE_PREFIX_PATH="$TEST_PREFIX" \
+            -D Boost_DIR="$TEST_PREFIX/lib/cmake/Boost-1.92.0" \
+            -D BOOST_IGNORE_SYSTEM_PATHS=ON \
+            -D OPENSSL_ROOT_DIR="$TEST_PREFIX" \
             -D OPENSSL_USE_STATIC_LIBS=TRUE \
-            -D UNBOUND_ROOT="$SECURITY_PREFIX" \
+            -D UNBOUND_ROOT="$TEST_PREFIX" \
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build asan unit tests

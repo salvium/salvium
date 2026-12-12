@@ -30,6 +30,7 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 #include <tuple>
 #include <queue>
@@ -171,6 +172,20 @@ std::string tools::wallet2::default_daemon_address = "";
 
 namespace
 {
+  bool has_native_binary_archive_header(const std::string &data)
+  {
+    static constexpr char archive_signature[] = "serialization::archive";
+    constexpr size_t signature_size = sizeof(archive_signature) - 1;
+
+    if (data.size() < sizeof(size_t) + signature_size)
+      return false;
+
+    size_t encoded_size = 0;
+    std::memcpy(&encoded_size, data.data(), sizeof(encoded_size));
+    return encoded_size == signature_size &&
+      std::memcmp(data.data() + sizeof(encoded_size), archive_signature, signature_size) == 0;
+  }
+
   std::string get_default_ringdb_path()
   {
     boost::filesystem::path dir = tools::get_default_data_dir();
@@ -7035,6 +7050,8 @@ void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
             catch (...)
             {
               LOG_PRINT_L0("Failed to open portable binary, trying unportable");
+              THROW_WALLET_EXCEPTION_IF(!has_native_binary_archive_header(cache_data), error::wallet_internal_error,
+                "invalid native wallet cache archive header");
               //if (use_fs) boost::filesystem::copy_file(m_wallet_file, m_wallet_file + ".unportable", boost::filesystem::copy_option::overwrite_if_exists);
               if (use_fs) tools::copy_file(m_wallet_file, m_wallet_file + ".unportable");
               std::stringstream iss;
@@ -7058,6 +7075,8 @@ void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
         catch (...)
         {
           LOG_PRINT_L0("Failed to open portable binary, trying unportable");
+          THROW_WALLET_EXCEPTION_IF(!has_native_binary_archive_header(cache_file_buf), error::wallet_internal_error,
+            "invalid native wallet cache archive header");
           //if (use_fs) boost::filesystem::copy_file(m_wallet_file, m_wallet_file + ".unportable", boost::filesystem::copy_option::overwrite_if_exists);
           if (use_fs) tools::copy_file(m_wallet_file, m_wallet_file + ".unportable");
           std::stringstream iss;

@@ -35,4 +35,3 @@ add_test(
     ${CMAKE_CURRENT_SOURCE_DIR}/fixed_difficulty_production_rejection.py
     $<TARGET_FILE:daemon>)
 set_tests_properties(fixed_difficulty_production_rejection PROPERTIES TIMEOUT 45)
-
