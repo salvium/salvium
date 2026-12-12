@@ -266,7 +266,7 @@
 #define HF_VERSION_REJECT_POISONED_REFS         13
 #define HF_VERSION_REALIGN_RCT_INDEX            13
 #define HF_VERSION_AUDIT_RECONCILIATION         14
-#define HF14_MAINNET_HEIGHT                     ((uint64_t)645000)
+#define HF14_MAINNET_HEIGHT                     ((uint64_t)643000)
 
 #define HF_VERSION_REQUIRE_VIEW_TAGS            255
 #define HF_VERSION_ENABLE_CONVERT               255

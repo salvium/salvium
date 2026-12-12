@@ -164,6 +164,7 @@ TEST(fix_main_security, empty_tree_hash_is_null)
 
 TEST(fix_main_security, hf14_schedule_and_reward)
 {
+  EXPECT_EQ(uint64_t{643000}, HF14_MAINNET_HEIGHT);
   ASSERT_GT(num_mainnet_hard_forks, 0u);
   const hardfork_t& fork = mainnet_hard_forks[num_mainnet_hard_forks - 1];
   EXPECT_EQ(HF_VERSION_AUDIT_RECONCILIATION, fork.version);
