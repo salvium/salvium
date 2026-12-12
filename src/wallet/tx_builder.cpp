@@ -36,7 +36,6 @@
 #include "carrot_core/exceptions.h"
 #include "carrot_core/output_set_finalization.h"
 #include "carrot_core/scan.h"
-#include "carrot_core/scan_unsafe.cpp"
 #include "carrot_core/address_utils.h"
 #include "carrot_core/core_types.h"
 #include "carrot_impl/address_device_ram_borrowed.h"
@@ -45,9 +44,10 @@
 #include "carrot_impl/input_selection.h"
 #include "cryptonote_basic/cryptonote_format_utils.h"
 #include "ringct/bulletproofs_plus.h"
-#include "wallet/scanning_tools.cpp"
+#include "ringct/rctSigs.h"
+#include "wallet/scanning_tools.h"
 #include "common/container_helpers.h"
-#include "carrot_core/payment_proposal.cpp"
+#include "carrot_core/payment_proposal.h"
 
 //third party headers
 
@@ -579,6 +579,7 @@ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposa
     wallet2::unique_index_container subtract_fee_from_outputs,
     const std::uint64_t top_block_index)
 {
+    CHECK_AND_ASSERT_THROW_MES(!dsts.empty(), "Transfer requires at least one destination");
     // Make sure all destinations have the SAME asset_type
     std::string asset_type = dsts[0].asset_type;
     if (dsts.size() > 1) {
@@ -974,6 +975,7 @@ bool get_address_openings_x_y(
     crypto::secret_key &x_out,
     crypto::secret_key &y_out)
 {
+    CHECK_AND_ASSERT_THROW_MES(src.real_output < src.outputs.size(), "Source output index out of range");
     // If the output is a return output, we can use the return output secret key
     // to derive x and y directly.
     const auto& return_output_map = w.get_account().get_return_output_map_ref();
@@ -1019,6 +1021,8 @@ bool get_address_openings_x_y(
         }
 
         crypto::hash s_sender_receiver;
+        CHECK_AND_ASSERT_THROW_MES(!main_derivations.empty() || src.real_output_in_tx_index < additional_derivations.size(),
+            "Source derivation index out of range");
         const crypto::key_derivation &kd = main_derivations.size()
             ? main_derivations[0]
             : additional_derivations[src.real_output_in_tx_index];
@@ -1034,6 +1038,7 @@ bool get_address_openings_x_y(
 
         const bool shared_ephemeral_pubkey = enote_ephemeral_pubkeys.size() == 1;
         const size_t ephemeral_pubkey_index = shared_ephemeral_pubkey ? 0 : src.real_output_in_tx_index;
+        CHECK_AND_ASSERT_THROW_MES(ephemeral_pubkey_index < enote_ephemeral_pubkeys.size(), "Source ephemeral key index out of range");
 
         // input_context
         carrot::input_context_t input_context;
@@ -1053,22 +1058,14 @@ bool get_address_openings_x_y(
         crypto::secret_key sender_extension_g_out;
         crypto::secret_key sender_extension_t_out;
         crypto::public_key address_spend_pubkey_out;
-        carrot::payment_id_t nominal_payment_id_out;
-        carrot::janus_anchor_t nominal_janus_anchor_out;
-        carrot::encrypted_janus_anchor_t encrypted_janus_anchor;
-        carrot::encrypted_payment_id_t encrypted_payment_id;
-        carrot::scan_carrot_dest_info(
-            rct::rct2pk(src.outputs[src.real_output].second.dest),
-            src.outputs[src.real_output].second.mask,
-            encrypted_janus_anchor,
-            encrypted_payment_id,
-            s_sender_receiver,
-            sender_extension_g_out,
-            sender_extension_t_out,
-            address_spend_pubkey_out,
-            nominal_payment_id_out,
-            nominal_janus_anchor_out
-        );
+        // Only the opening is needed here. Do not decrypt unrelated metadata
+        // from placeholder or unavailable encrypted values.
+        carrot::make_carrot_onetime_address_extension_g(s_sender_receiver,
+            src.outputs[src.real_output].second.mask,sender_extension_g_out);
+        carrot::make_carrot_onetime_address_extension_t(s_sender_receiver,
+            src.outputs[src.real_output].second.mask,sender_extension_t_out);
+        carrot::recover_address_spend_pubkey(rct::rct2pk(src.outputs[src.real_output].second.dest),
+            s_sender_receiver,src.outputs[src.real_output].second.mask,address_spend_pubkey_out);
         r = w.get_account().try_searching_for_opening_for_onetime_address(
             address_spend_pubkey_out,
             sender_extension_g_out,
@@ -1117,7 +1114,6 @@ void encrypt_change_index(
     // 4. calculate change masks 
     for (const auto &d: destinations) {
         // get shared secret
-        mx25519_pubkey eph_pubkey;
         mx25519_pubkey s_sender_receiver_unctx;
         if (std::get<2>(d)) {
             // normal payment proposal
@@ -1126,12 +1122,11 @@ void encrypt_change_index(
                     return p.destination.address_spend_pubkey == std::get<0>(d);
                 });
             CHECK_AND_ASSERT_THROW_MES(it != proposals.end(), "Failed to find normal payment proposal");
-            carrot::get_normal_proposal_ecdh_parts(
-                *it,
-                input_context,
-                eph_pubkey,
-                s_sender_receiver_unctx
-            );
+            const crypto::secret_key ephemeral_privkey = carrot::get_enote_ephemeral_privkey(*it, input_context);
+            CHECK_AND_ASSERT_THROW_MES(
+                carrot::make_carrot_uncontextualized_shared_key_sender(ephemeral_privkey,
+                    it->destination.address_view_pubkey, s_sender_receiver_unctx),
+                "Failed to derive normal payment shared key");
         } else {
             s_sender_receiver_unctx = crypto::rand<mx25519_pubkey>();
         }

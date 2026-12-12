@@ -2163,6 +2163,7 @@ private:
     uint64_t get_segregation_fork_height() const;
 
     std::map<std::pair<uint64_t, uint64_t>, size_t> create_output_tracker_cache() const;
+    void rebuild_locked_coins();
 
     void init_type(hw::device::device_type device_type);
     void setup_new_blockchain();
