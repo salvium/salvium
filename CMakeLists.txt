@@ -380,6 +380,8 @@ if(NOT MANUAL_SUBMODULES)
   endif()
 endif()
 
+include(ApplyRapidJsonSecurityPatches)
+
 set(CMAKE_C_FLAGS_RELEASE "-DNDEBUG ${OPT_FLAGS_RELEASE}")
 set(CMAKE_CXX_FLAGS_RELEASE "-DNDEBUG ${OPT_FLAGS_RELEASE}")
 
@@ -463,7 +465,7 @@ elseif(CMAKE_SYSTEM_NAME MATCHES ".*BSDI.*")
   set(BSDI TRUE)
 endif()
 
-include_directories(external/rapidjson/include external/easylogging++ src contrib/epee/include external external/miniupnp/miniupnpc/include external/supercop/include external/mx25519/include)
+include_directories("${SALVIUM_RAPIDJSON_INCLUDE_DIR}" external/easylogging++ src contrib/epee/include external external/miniupnp/miniupnpc/include external/supercop/include external/mx25519/include)
 
 if(APPLE)
   cmake_policy(SET CMP0042 NEW)

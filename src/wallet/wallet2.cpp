@@ -10141,6 +10141,9 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
         chunk_req.outputs.push_back(req.outputs[offset + i]);
 
       const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+      // Ring selection can outlive a remote node's HTTP keep-alive window.
+      if (offset == 0)
+        m_http_client->disconnect();
       uint64_t pre_call_credits = m_rpc_payment_state.credits;
       chunk_req.client = get_client_signature();
       bool r = epee::net_utils::invoke_http_bin("/get_outs.bin", chunk_req, chunk_daemon_resp, *m_http_client, rpc_timeout);

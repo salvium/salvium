@@ -299,6 +299,7 @@ namespace crypto {
   };
 
   void crypto_ops::generate_signature(const hash &prefix_hash, const public_key &pub, const secret_key &sec, signature &sig) {
+    sig.sign_mask = 0;
     ge_p3 tmp3;
     ec_scalar k;
     s_comm buf;
@@ -356,6 +357,7 @@ namespace crypto {
   //
   // NOTE: This generates old v1 proofs, and is for TESTING ONLY
   void crypto_ops::generate_tx_proof_v1(const hash &prefix_hash, const public_key &R, const public_key &A, const boost::optional<public_key> &B, const public_key &D, const secret_key &r, signature &sig) {
+    sig.sign_mask = 0;
     // sanity check
     ge_p3 R_p3;
     ge_p3 A_p3;
@@ -432,6 +434,7 @@ namespace crypto {
   //
   // Generates only proofs for InProofV2 and OutProofV2
   void crypto_ops::generate_tx_proof(const hash &prefix_hash, const public_key &R, const public_key &A, const boost::optional<public_key> &B, const public_key &D, const secret_key &r, signature &sig) {
+    sig.sign_mask = 0;
     // sanity check
     ge_p3 R_p3;
     ge_p3 A_p3;
@@ -1238,6 +1241,7 @@ POP_WARNINGS
     sc_0(&sum);
     buf->h = prefix_hash;
     for (i = 0; i < pubs_count; i++) {
+      sig[i].sign_mask = 0;
       ge_p2 tmp2;
       ge_p3 tmp3;
       if (i == sec_index) {

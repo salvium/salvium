@@ -1,8 +1,8 @@
 package=expat
-$(package)_version=2.8.1
+$(package)_version=2.11.0
 $(package)_download_path=https://github.com/libexpat/libexpat/releases/download/R_$(subst .,_,$($(package)_version))/
 $(package)_file_name=$(package)-$($(package)_version).tar.bz2
-$(package)_sha256_hash=f5833dd2e1cd7739ec9182804a1a29c4f0cc7c2f26b633d3a2188b7766a88ecb
+$(package)_sha256_hash=e4fad0deffe151dbb4ba23226211a4c607765bebfbe02772db3644a928482777
 
 define $(package)_set_vars
 $(package)_config_opts=--disable-shared --without-docbook --without-tests --without-examples

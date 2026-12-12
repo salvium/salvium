@@ -59,6 +59,22 @@ private:
 public:
   TestDB() { m_open = true; }
 
+  void append_weight(size_t block_weight, uint64_t long_term_block_weight, uint8_t version)
+  {
+    const uint64_t block_height = blocks.size();
+    blocks.push_back({block_weight, long_term_block_weight});
+
+    cryptonote::block blk{};
+    blk.major_version = version;
+    blk.minor_version = version;
+    if (m_hardfork != nullptr && !m_hardfork->add(blk, block_height))
+    {
+      std::cerr << "Failed to advance hard-fork state at height " << block_height
+                << " using version " << static_cast<unsigned>(version) << std::endl;
+      throw std::runtime_error("Failed to advance hard-fork state in block weight test");
+    }
+  }
+
   virtual void add_block( const cryptonote::block& blk
                         , size_t block_weight
                         , uint64_t long_term_block_weight
@@ -134,7 +150,8 @@ private:
   { \
     fprintf(stderr, "Failed to init blockchain\n"); \
     exit(1); \
-  }
+  } \
+  TestDB& test_db = static_cast<TestDB&>(bc->get_db());
 
 #define PREFIX(hf_version) PREFIX_WINDOW(hf_version, LONG_TERM_BLOCK_WEIGHT_WINDOW)
 
@@ -148,16 +165,12 @@ static uint32_t lcg()
 
 static void test(test_t t, uint64_t blocks)
 {
-  PREFIX(10);
+  PREFIX(HF_VERSION_2021_SCALING);
 
   for (uint64_t h = 0; h < LONG_TERM_BLOCK_WEIGHT_WINDOW; ++h)
   {
-    cryptonote::block b;
-    b.major_version = 1;
-    b.minor_version = 1;
-    cryptonote::audit_block_info abi;
-    cryptonote::yield_block_info ybi;
-    bc->get_db().add_block(std::make_pair(b, ""), 300000, 300000, bc->get_db().height(), bc->get_db().height(), {}, cryptonote::FAKECHAIN, ybi, abi);
+    const uint8_t version = test_db.height() < LONG_TERM_BLOCK_WEIGHT_WINDOW ? 1 : HF_VERSION_2021_SCALING;
+    test_db.append_weight(300000, 300000, version);
     if (!bc->update_next_cumulative_weight_limit())
     {
       fprintf(stderr, "Failed to update cumulative weight limit 1\n");
@@ -188,12 +201,7 @@ static void test(test_t t, uint64_t blocks)
         exit(1);
     }
     uint64_t ltw = bc->get_next_long_term_block_weight(w);
-    cryptonote::block b;
-    b.major_version = HF_VERSION_2021_SCALING;
-    b.minor_version = HF_VERSION_2021_SCALING;
-    cryptonote::audit_block_info abi;
-    cryptonote::yield_block_info ybi;
-    bc->get_db().add_block(std::make_pair(std::move(b), ""), w, ltw, bc->get_db().height(), bc->get_db().height(), {}, cryptonote::FAKECHAIN, ybi, abi);
+    test_db.append_weight(w, ltw, HF_VERSION_2021_SCALING);
 
     if (!bc->update_next_cumulative_weight_limit())
     {

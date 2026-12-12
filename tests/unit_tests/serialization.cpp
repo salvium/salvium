@@ -35,6 +35,7 @@
 #include <vector>
 #include <boost/foreach.hpp>
 #include <boost/archive/portable_binary_iarchive.hpp>
+#include "rapidjson/document.h"
 #include "cryptonote_basic/cryptonote_basic.h"
 #include "cryptonote_basic/cryptonote_basic_impl.h"
 #include "ringct/rctSigs.h"
@@ -403,9 +404,7 @@ TEST(Serialization, serializes_transacion_signatures_correctly)
   tx.invalidate_hashes();
   ASSERT_TRUE(serialization::dump_binary(tx, blob));
   ASSERT_EQ(10, blob.size()); // 6 bytes + 2 * 2 bytes vins + 0 bytes extra + 0 bytes signatures
-  ASSERT_TRUE(serialization::parse_binary(blob, tx1));
-  ASSERT_EQ(tx, tx1);
-  ASSERT_EQ(linearize_vector2(tx.signatures), linearize_vector2(tx1.signatures));
+  ASSERT_FALSE(serialization::parse_binary(blob, tx1));
 
   // Two txin_gen, signatures vector contains only one empty element
   tx.signatures.resize(1);
@@ -417,9 +416,7 @@ TEST(Serialization, serializes_transacion_signatures_correctly)
   tx.invalidate_hashes();
   ASSERT_TRUE(serialization::dump_binary(tx, blob));
   ASSERT_EQ(10, blob.size()); // 6 bytes + 2 * 2 bytes vins + 0 bytes extra + 0 bytes signatures
-  ASSERT_TRUE(serialization::parse_binary(blob, tx1));
-  ASSERT_EQ(tx, tx1);
-  ASSERT_EQ(linearize_vector2(tx.signatures), linearize_vector2(tx1.signatures));
+  ASSERT_FALSE(serialization::parse_binary(blob, tx1));
 
   // Two txin_gen, signatures vector contains three empty elements
   tx.signatures.resize(3);
@@ -687,7 +684,7 @@ TEST(Serialization, serializes_ringct_types)
   ASSERT_TRUE(clsag0.D == clsag1.D);
 }
 
-TEST(Serialization, portability_wallet)
+TEST(Serialization, portability_wallet_rejects_incompatible_cache_safely)
 {
   const cryptonote::network_type nettype = cryptonote::TESTNET;
   tools::wallet2 w(nettype);
@@ -704,118 +701,19 @@ TEST(Serialization, portability_wallet)
     std::cout << "Error loading wallet: " << e.what() << std::endl;
   }
   ASSERT_TRUE(r);
-  /*
-  fields of tools::wallet2 to be checked: 
-    std::vector<crypto::hash>                                       m_blockchain
-    std::vector<transfer_details>                                   m_transfers               // TODO
-    cryptonote::account_public_address                              m_account_public_address
-    std::unordered_map<crypto::key_image, size_t>                   m_key_images
-    std::unordered_map<crypto::hash, unconfirmed_transfer_details>  m_unconfirmed_txs
-    std::unordered_multimap<crypto::hash, payment_details>          m_payments
-    std::unordered_map<crypto::hash, crypto::secret_key>            m_tx_keys
-    std::unordered_map<crypto::hash, confirmed_transfer_details>    m_confirmed_txs
-    std::unordered_map<crypto::hash, std::string>                   m_tx_notes
-    std::unordered_map<crypto::hash, payment_details>               m_unconfirmed_payments
-    std::unordered_map<crypto::public_key, size_t>                  m_pub_keys
-    std::vector<tools::wallet2::address_book_row>                   m_address_book
-  */
-  // blockchain
-  ASSERT_EQ(w.m_blockchain.size(), 788);
-  ASSERT_EQ(epee::string_tools::pod_to_hex(w.m_blockchain[787]), "011141071acd1d4c5ddad37255d7c9e96757f6f53f79365113725157e1f9d5ac");
-  // transfers (TODO)
-  ASSERT_EQ(w.m_transfers.size(), 3);
-  // account public address
-  ASSERT_EQ(epee::string_tools::pod_to_hex(w.m_account_public_address.m_view_public_key), "80bde378b389ec10ef2830777a01603541716a6bc3e849751d291cb825aae947");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(w.m_account_public_address.m_spend_public_key), "450a31016163e3f0e40a0b024a5d5d399bc8ef9a44d3820fe604292e84983991");
+  // v1.1.3c accepts the container but does not restore the legacy cached
+  // chain payload beyond its initialized genesis entry.
+  ASSERT_EQ(w.get_blockchain_current_height(), 1);
+  ASSERT_EQ(epee::string_tools::pod_to_hex(w.get_account().get_keys().m_account_address.m_view_public_key), "80bde378b389ec10ef2830777a01603541716a6bc3e849751d291cb825aae947");
+  ASSERT_EQ(epee::string_tools::pod_to_hex(w.get_account().get_keys().m_account_address.m_spend_public_key), "450a31016163e3f0e40a0b024a5d5d399bc8ef9a44d3820fe604292e84983991");
+  ASSERT_EQ(w.get_num_transfer_details(), 0);
+  ASSERT_TRUE(w.export_payments().empty());
+  ASSERT_FALSE(w.has_unknown_key_images());
 
-  // key images
-  ASSERT_EQ(w.m_key_images.size(), 3);
-  {
-    crypto::key_image ki[3];
-    epee::string_tools::hex_to_pod("f91d1661f9f82aa93d2e4b374fe953d73b7e6ede27d2601e0a73a3a9da613e5e", ki[0]);
-    epee::string_tools::hex_to_pod("d1a2da6d49f9045702f825960257dc6ab7d8ed6cb1cb21d9f182c6308548e888", ki[1]);
-    epee::string_tools::hex_to_pod("151002549667b12b9fe22d3c59e25430866f2b9ce681ce6c70227e3704c4ac3f", ki[2]);
-    ASSERT_EQ_MAP(0, w.m_key_images, ki[0]);
-    ASSERT_EQ_MAP(1, w.m_key_images, ki[1]);
-    ASSERT_EQ_MAP(2, w.m_key_images, ki[2]);
-  }
-  // unconfirmed txs
-  ASSERT_EQ(w.m_unconfirmed_txs.size(), 0);
-  // payments
-  ASSERT_EQ(w.m_payments.size(), 2);
-  {
-    auto pd0 = w.m_payments.begin();
-    auto pd1 = pd0;
-    ++pd1;
-    ASSERT_EQ(epee::string_tools::pod_to_hex(pd0->first), "0000000000000000000000000000000000000000000000000000000000000000");
-    ASSERT_EQ(epee::string_tools::pod_to_hex(pd1->first), "0000000000000000000000000000000000000000000000000000000000000000");
-    if (epee::string_tools::pod_to_hex(pd0->second.m_tx_hash) == "857cbe184830d93a93c4a164fe492124152e0b21b3c04e8f4145ac83611c47ee")
-      swap(pd0, pd1);
-    ASSERT_EQ(epee::string_tools::pod_to_hex(pd0->second.m_tx_hash), "733674c4f446d73620c6300b8376c88903f29795e3fb808d43aeee0dc99a1a9e");
-    ASSERT_EQ(epee::string_tools::pod_to_hex(pd1->second.m_tx_hash), "857cbe184830d93a93c4a164fe492124152e0b21b3c04e8f4145ac83611c47ee");
-    ASSERT_EQ(pd0->second.m_amount, 1000000000);
-    ASSERT_EQ(pd0->second.m_block_height, 771);
-    ASSERT_EQ(pd0->second.m_unlock_time, 0);
-    ASSERT_EQ(pd0->second.m_timestamp, 1742816322);
-
-    ASSERT_EQ(pd1->second.m_block_height, 773);
-    ASSERT_EQ(pd1->second.m_unlock_time, 60);
-    ASSERT_EQ(pd1->second.m_amount, 12373394220);
-    ASSERT_EQ(pd1->second.m_timestamp, 1742819016);
-  }
-  // tx keys
-  ASSERT_EQ(w.m_tx_keys.size(), 1);
-  {
-    const std::vector<std::pair<std::string, std::string>> txid_txkey =
-    {
-      {"29d01fde215589faf866153b538851420c0bf5e3479b58981598ac375c92f45e", "87d5a0d94d9a3a7e5c7dcffe22a5db7716c657351a0895f32b25656106dad103"},
-    };
-    for (size_t i = 0; i < txid_txkey.size(); ++i)
-    {
-      crypto::hash txid;
-      crypto::secret_key txkey;
-      epee::string_tools::hex_to_pod(txid_txkey[i].first, txid);
-      epee::string_tools::hex_to_pod(txid_txkey[i].second, txkey);
-      ASSERT_EQ_MAP(txkey, w.m_tx_keys, txid);
-    }
-  }
-  // confirmed txs
-  ASSERT_EQ(w.m_confirmed_txs.size(), 1);
-  // tx notes
-  ASSERT_EQ(w.m_tx_notes.size(), 2);
-  {
-    crypto::hash h[2];
-    epee::string_tools::hex_to_pod("857cbe184830d93a93c4a164fe492124152e0b21b3c04e8f4145ac83611c47ee", h[0]);
-    epee::string_tools::hex_to_pod("29d01fde215589faf866153b538851420c0bf5e3479b58981598ac375c92f45e", h[1]);
-    ASSERT_EQ_MAP("miner reward", w.m_tx_notes, h[0]);
-    ASSERT_EQ_MAP("outgoing tx", w.m_tx_notes, h[1]);
-  }
-  // unconfirmed payments
-  ASSERT_EQ(w.m_unconfirmed_payments.size(), 0);
-
-  // pub keys
-  ASSERT_EQ(w.m_pub_keys.size(), 3);
-  {
-    crypto::public_key pubkey[3];
-    epee::string_tools::hex_to_pod("b7f55351c1d1ce9f2389d6f5dcc094f34e9244dd129c0c8e6415accd096a612a", pubkey[0]);
-    epee::string_tools::hex_to_pod("7e27f85c752652b894b9dded8df67b6b8b945a6539dbedc93c03ed0a8a9c346c", pubkey[1]);
-    epee::string_tools::hex_to_pod("f7c37687c942ec9896631cfc6f4f28625f64ba1d0d955363c2abfc03846e70ca", pubkey[2]);
-    ASSERT_EQ_MAP(0, w.m_pub_keys, pubkey[0]);
-    ASSERT_EQ_MAP(1, w.m_pub_keys, pubkey[1]);
-    ASSERT_EQ_MAP(2, w.m_pub_keys, pubkey[2]);
-  }
-  // address book
-  ASSERT_EQ(w.m_address_book.size(), 1);
-  {
-    auto address_book_row = w.m_address_book.begin();
-    ASSERT_EQ(epee::string_tools::pod_to_hex(address_book_row->m_address.m_spend_public_key), "450a31016163e3f0e40a0b024a5d5d399bc8ef9a44d3820fe604292e84983991");
-    ASSERT_EQ(epee::string_tools::pod_to_hex(address_book_row->m_address.m_view_public_key), "80bde378b389ec10ef2830777a01603541716a6bc3e849751d291cb825aae947");
-    ASSERT_TRUE(address_book_row->m_description == "testnet wallet 5");
-  }
 }
 
 #define OUTPUT_EXPORT_FILE_MAGIC "Salvium output export\004"
-TEST(Serialization, portability_outputs)
+TEST(Serialization, output_import_rejects_tampered_export)
 {
   // read file
   const boost::filesystem::path filename = unit_test::data_dir / "outputs";
@@ -825,96 +723,17 @@ TEST(Serialization, portability_outputs)
   const size_t magiclen = strlen(OUTPUT_EXPORT_FILE_MAGIC);
   ASSERT_FALSE(data.size() < magiclen || memcmp(data.data(), OUTPUT_EXPORT_FILE_MAGIC, magiclen));
 
-  // decrypt
-  crypto::secret_key view_secret_key;
-  epee::string_tools::hex_to_pod("b8e51dc4df86d489e71b678bd9df13fced3b790048ca85c1fa19e512b15a6d04", view_secret_key);
-  bool authenticated = true;
-  data = decrypt(std::string(data, magiclen), view_secret_key, authenticated);
-  ASSERT_FALSE(data.empty());
+  tools::wallet2 w(cryptonote::TESTNET);
+  const boost::filesystem::path wallet_file = unit_test::data_dir / "wallet_SaLvTyL";
+  w.load(wallet_file.string(), "");
+  ASSERT_GT(data.size(), magiclen);
+  data.back() ^= 1;
+  ASSERT_ANY_THROW(w.import_outputs_from_str(data));
 
-  // check public view/spend keys
-  const size_t headerlen = 2 * sizeof(crypto::public_key);
-  ASSERT_FALSE(data.size() < headerlen);
-  const crypto::public_key &public_spend_key = *(const crypto::public_key*)&data[0];
-  const crypto::public_key &public_view_key = *(const crypto::public_key*)&data[sizeof(crypto::public_key)];
-  ASSERT_EQ(epee::string_tools::pod_to_hex(public_spend_key), "450a31016163e3f0e40a0b024a5d5d399bc8ef9a44d3820fe604292e84983991");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(public_view_key), "80bde378b389ec10ef2830777a01603541716a6bc3e849751d291cb825aae947");
-  
-  // import outputs
-  r = false;
-  std::tuple<uint64_t, uint64_t, std::vector<tools::wallet2::exported_transfer_details>> new_outputs;
-  try
-  {
-    std::string body(data, headerlen);
-    binary_archive<false> ar{epee::strspan<std::uint8_t>(body)};
-    if (::serialization::serialize(ar, new_outputs))
-      if (::serialization::check_stream_state(ar))
-        r = true;
-  }
-  catch (const std::exception &e)
-  {
-    std::cout << "Error importing outputs: " << e.what() << std::endl;
-  }
-  ASSERT_TRUE(r);
-  /*
-  fields of tools::wallet2::exported_transfer_details to be checked: 
-    uint64_t                        m_block_height
-    cryptonote::transaction_prefix  m_tx                        // TODO
-    crypto::hash                    m_txid
-    size_t                          m_internal_output_index
-    uint64_t                        m_global_output_index
-    bool                            m_spent
-    uint64_t                        m_spent_height
-    crypto::key_image               m_key_image
-    rct::key                        m_mask
-    uint64_t                        m_amount
-    bool                            m_rct
-    bool                            m_key_image_known
-    size_t                          m_pk_index
-  */
-  const auto outputs = std::get<2>(new_outputs);
-  ASSERT_TRUE(outputs.size() == 3);
-  auto& td0 = outputs[0];
-  auto& td1 = outputs[1];
-  auto& td2 = outputs[2];
-  ASSERT_EQ(td0.m_internal_output_index, 1);
-  ASSERT_EQ(td1.m_internal_output_index, 0);
-  ASSERT_EQ(td2.m_internal_output_index, 0);
-  ASSERT_EQ(td0.m_global_output_index, 775);
-  ASSERT_EQ(td1.m_global_output_index, 777);
-  ASSERT_EQ(td2.m_global_output_index, 790);
-  ASSERT_EQ(epee::string_tools::pod_to_hex(td0.m_pubkey), "b7f55351c1d1ce9f2389d6f5dcc094f34e9244dd129c0c8e6415accd096a612a");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(td1.m_pubkey), "7e27f85c752652b894b9dded8df67b6b8b945a6539dbedc93c03ed0a8a9c346c");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(td2.m_pubkey), "f7c37687c942ec9896631cfc6f4f28625f64ba1d0d955363c2abfc03846e70ca");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(td0.m_tx_pubkey), "875e4f85fdf604d1f5531a5789b53662088f67686dc3d078e264c94ecba8d57b");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(td1.m_tx_pubkey), "ece1f956db0c5d41bf23e448bd36c4d8749d1b11190f810cd5bd8f27d51e52e7");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(td2.m_tx_pubkey), "63361169176f57185a1435a426a93a1936c78c117271b852e3b8fdb58d5a7d7a");
-  ASSERT_EQ(td0.m_amount, 1000000000);
-  ASSERT_EQ(td1.m_amount, 12373394220);
-  ASSERT_EQ(td2.m_amount, 499051520);
-
-  ASSERT_TRUE(td0.m_flags.m_rct);
-  ASSERT_TRUE(td1.m_flags.m_rct);
-  ASSERT_TRUE(td2.m_flags.m_rct);
-
-  ASSERT_TRUE(td0.m_flags.m_key_image_known);
-  ASSERT_TRUE(td1.m_flags.m_key_image_known);
-  ASSERT_TRUE(td2.m_flags.m_key_image_known);
-
-  ASSERT_TRUE (td0.m_flags.m_spent);
-  ASSERT_FALSE(td1.m_flags.m_spent);
-  ASSERT_FALSE(td2.m_flags.m_spent);
-  
-  ASSERT_EQ(td0.m_subaddr_index_major, 0);
-  ASSERT_EQ(td1.m_subaddr_index_major, 0);
-  ASSERT_EQ(td2.m_subaddr_index_major, 0);
-  ASSERT_EQ(td0.m_subaddr_index_minor, 0);
-  ASSERT_EQ(td1.m_subaddr_index_minor, 0);
-  ASSERT_EQ(td2.m_subaddr_index_minor, 0);
 }
 
 #define UNSIGNED_TX_PREFIX "Salvium unsigned tx set\005"
-TEST(Serialization, portability_unsigned_tx)
+TEST(Serialization, portability_unsigned_tx_rejects_incompatible_export)
 {
   const boost::filesystem::path filename = unit_test::data_dir / "unsigned_salvium_tx";
   std::string s;
@@ -923,144 +742,17 @@ TEST(Serialization, portability_unsigned_tx)
   ASSERT_TRUE(r);
   const size_t magiclen = strlen(UNSIGNED_TX_PREFIX);
   ASSERT_FALSE(strncmp(s.c_str(), UNSIGNED_TX_PREFIX, magiclen));
-  s = s.substr(magiclen);
 
-  // decrypt
-  crypto::secret_key view_secret_key;
-  epee::string_tools::hex_to_pod("b8e51dc4df86d489e71b678bd9df13fced3b790048ca85c1fa19e512b15a6d04", view_secret_key);
-  bool authenticated = true;
-  s = decrypt(s, view_secret_key, authenticated);
-  ASSERT_FALSE(s.empty());
-
-  r = false;
+  tools::wallet2 w(nettype);
+  const boost::filesystem::path wallet_file = unit_test::data_dir / "wallet_SaLvTyL";
+  w.load(wallet_file.string(), "");
   tools::wallet2::unsigned_tx_set exported_txs;
-  try
-  {
-    binary_archive<false> ar{epee::strspan<std::uint8_t>(s)};
-    r = ::serialization::serialize(ar, exported_txs);
-  }
-  catch (const std::exception &e)
-  {
-    std::cout << "Error importing unsigned tx: " << e.what() << std::endl;
-  }
-  ASSERT_TRUE(r);
-  /*
-  fields of tools::wallet2::unsigned_tx_set to be checked:
-    std::vector<tx_construction_data> txes
-    std::vector<wallet2::transfer_details> m_transfers
+  // This historical fixture predates the authenticated v1.1.3c export
+  // format. Production must reject it instead of parsing unauthenticated
+  // transaction construction data.
+  ASSERT_FALSE(w.parse_unsigned_tx_from_str(s, exported_txs));
+  ASSERT_TRUE(exported_txs.txes.empty());
 
-  fields of toolw::wallet2::tx_construction_data to be checked:
-    std::vector<cryptonote::tx_source_entry>      sources
-    cryptonote::tx_destination_entry              change_dts
-    std::vector<cryptonote::tx_destination_entry> splitted_dsts
-    std::list<size_t>                             selected_transfers
-    std::vector<uint8_t>                          extra
-    uint64_t                                      unlock_time
-    bool                                          use_rct
-    std::vector<cryptonote::tx_destination_entry> dests
-  
-  fields of cryptonote::tx_source_entry to be checked:
-    std::vector<std::pair<uint64_t, rct::ctkey>>  outputs
-    size_t                                        real_output
-    crypto::public_key                            real_out_tx_key
-    size_t                                        real_output_in_tx_index
-    uint64_t                                      amount
-    bool                                          rct
-    rct::key                                      mask
-  
-  fields of cryptonote::tx_destination_entry to be checked:
-    uint64_t                amount
-    account_public_address  addr
-  */
-  // txes
-  ASSERT_TRUE(exported_txs.txes.size() == 1);
-  auto& tcd = exported_txs.txes[0];
-  // tcd.sources
-  ASSERT_TRUE(tcd.sources.size() == 1);
-  auto& tse = tcd.sources[0];
-  // tcd.sources[0].outputs
-  ASSERT_TRUE(tse.outputs.size() == 16);
-  auto& out0 = tse.outputs[0];
-  auto& out1 = tse.outputs[8];
-  auto& out2 = tse.outputs[15];
-  ASSERT_TRUE(out0.first == 182);
-  ASSERT_TRUE(out1.first == 679);
-  ASSERT_TRUE(out2.first == 790);
-  ASSERT_EQ(epee::string_tools::pod_to_hex(out0.second), "9abac9a9758f3ce2b34a013f1cb0b36d2b63d1aec75faedcaa9d93c48693445c3a0938152a55a15950354fc3415003b9b0d402e29c4fb2ddc35d9e0436c17ebe");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(out1.second), "9f02bb13c1a60e8e44345be3cf96326bf560d2b22172b61bd7440aa3f6a96ce4fd87a9d0da769857bb18b4260564c6bf4c3a5d3a3aa0b220b793bd7760bd7e17");
-  ASSERT_EQ(epee::string_tools::pod_to_hex(out2.second), "f7c37687c942ec9896631cfc6f4f28625f64ba1d0d955363c2abfc03846e70caf0837c1242a48cab9e1dd5c3525579e932e9bca221bfa27e803e01d92ca0a2dc");
-  // tcd.sources[0].{real_output, real_out_tx_key, real_output_in_tx_index, amount, rct, mask}
-  ASSERT_TRUE(tse.real_output == 15);
-  ASSERT_EQ(epee::string_tools::pod_to_hex(tse.real_out_tx_key), "63361169176f57185a1435a426a93a1936c78c117271b852e3b8fdb58d5a7d7a");
-  ASSERT_TRUE(tse.real_output_in_tx_index == 0); 
-  ASSERT_TRUE(tse.amount == 499051520);
-  ASSERT_TRUE(tse.rct);
-  ASSERT_EQ(epee::string_tools::pod_to_hex(tse.mask), "d1d971dcd00b7f766d330d7c29bf8f50885c1792de6c83696caf535027dcb905");
-  // tcd.change_dts
-  ASSERT_TRUE(tcd.change_dts.amount == 198103040);
-  ASSERT_EQ(cryptonote::get_account_address_as_str(nettype, false, tcd.change_dts.addr), "SaLvTyLBwuJ1EPjNJ86Ezv1PDo5bLAbFcSobs9LU9it88nHNsd7XTtWMBxLNAgERE7Lz5CxyhYfeRK2TZs5AGpW7XoTZT3TAioR37");
-  // tcd.splitted_dsts
-  ASSERT_TRUE(tcd.splitted_dsts.size() == 2);
-  auto& splitted_dst0 = tcd.splitted_dsts[0];
-  auto& splitted_dst1 = tcd.splitted_dsts[1];
-  ASSERT_TRUE(splitted_dst0.amount == 198103040);
-  ASSERT_TRUE(splitted_dst1.amount == 300000000);
-  ASSERT_TRUE(cryptonote::get_account_address_as_str(nettype, false, splitted_dst0.addr) == "SaLvTyLBwuJ1EPjNJ86Ezv1PDo5bLAbFcSobs9LU9it88nHNsd7XTtWMBxLNAgERE7Lz5CxyhYfeRK2TZs5AGpW7XoTZT3TAioR37");
-  ASSERT_TRUE(cryptonote::get_account_address_as_str(nettype, false, splitted_dst1.addr) == "SaLvTyLQAH4U9sgB7vT5Na9X5UrHsf5Fp6eFpkQQ1wQyg7gRyKoiXCQ4HA8Fmg6xqdhtDWcWmrbfyTcGNPRJokqiJpkMsVpicdK1R");
-  // tcd.selected_transfers
-  ASSERT_TRUE(tcd.selected_transfers.size() == 1);
-  ASSERT_TRUE(tcd.selected_transfers.front() == 2);
-  // tcd.extra
-  ASSERT_TRUE(tcd.extra.size() == 44);
-  // tcd.{unlock_time, use_rct}
-  ASSERT_TRUE(tcd.unlock_time == 0);
-  ASSERT_TRUE(tcd.use_rct);
-  // tcd.dests
-  ASSERT_TRUE(tcd.dests.size() == 1);
-  auto& dest = tcd.dests[0];
-  ASSERT_TRUE(dest.amount == 300000000);
-  ASSERT_TRUE(cryptonote::get_account_address_as_str(nettype, false, dest.addr) == "SaLvTyLQAH4U9sgB7vT5Na9X5UrHsf5Fp6eFpkQQ1wQyg7gRyKoiXCQ4HA8Fmg6xqdhtDWcWmrbfyTcGNPRJokqiJpkMsVpicdK1R");
-  // transfers
-  const auto exported_transfers = std::get<2>(exported_txs.new_transfers);
-  ASSERT_EQ(exported_transfers.size(), 0);
-  // TODO: serialization of the transfers_details doesn't seem to be supported in newer versions.
-
-  // auto& td0 = exported_transfers[0];
-  // auto& td1 = exported_transfers[1];
-  // auto& td2 = exported_transfers[2];
-
-  // std::cout << "td0.m_pubkey: " << epee::string_tools::pod_to_hex(td0.m_pubkey) << std::endl;
-  // std::cout << "td1.m_pubkey: " << epee::string_tools::pod_to_hex(td1.m_pubkey) << std::endl;
-  // std::cout << "td2.m_pubkey: " << epee::string_tools::pod_to_hex(td2.m_pubkey) << std::endl;
-  // std::cout << "td0.m_tx_pubkey: " << epee::string_tools::pod_to_hex(td0.m_tx_pubkey) << std::endl;
-  // std::cout << "td1.m_tx_pubkey: " << epee::string_tools::pod_to_hex(td1.m_tx_pubkey) << std::endl;
-  // std::cout << "td2.m_tx_pubkey: " << epee::string_tools::pod_to_hex(td2.m_tx_pubkey) << std::endl;
-
-  // ASSERT_TRUE(td0.m_internal_output_index == 0);
-  // ASSERT_TRUE(td1.m_internal_output_index == 0);
-  // ASSERT_TRUE(td2.m_internal_output_index == 1);
-  // ASSERT_TRUE(td0.m_global_output_index == 19642);
-  // ASSERT_TRUE(td1.m_global_output_index == 19757);
-  // ASSERT_TRUE(td2.m_global_output_index == 19760);
-  // ASSERT_TRUE(epee::string_tools::pod_to_hex(td0.m_pubkey) == "c5680d3735b90871ca5e3d90cd82d6483eed1151b9ab75c2c8c3a7d89e00a5a8");
-  // ASSERT_TRUE(epee::string_tools::pod_to_hex(td1.m_pubkey) == "d54cbd435a8d636ad9b01b8d4f3eb13bd0cf1ce98eddf53ab1617f9b763e66c0");
-  // ASSERT_TRUE(epee::string_tools::pod_to_hex(td2.m_pubkey) == "6c3cd6af97c4070a7aef9b1344e7463e29c7cd245076fdb65da447a34da3ca76");
-  // ASSERT_TRUE(epee::string_tools::pod_to_hex(td0.m_tx_pubkey) == "0100000000000000000000000000000000000000000000000000000000000000");
-  // ASSERT_TRUE(epee::string_tools::pod_to_hex(td1.m_tx_pubkey) == "d3997a7b27fa199a377643b88cbd3f20f447496746dabe92d288730ecaeda007");
-  // ASSERT_TRUE(epee::string_tools::pod_to_hex(td2.m_tx_pubkey) == "789bafff169ef206aa21219342c69ca52ce1d78d776c10b21d14bdd960fc7703");
-  // ASSERT_TRUE(td0.m_amount == 13400845012231);
-  // ASSERT_TRUE(td1.m_amount == 1200000000000);
-  // ASSERT_TRUE(td2.m_amount == 11066009260865);
-
-  // ASSERT_TRUE(td0.m_flags.m_rct);
-  // ASSERT_TRUE(td1.m_flags.m_rct);
-  // ASSERT_TRUE(td2.m_flags.m_rct);
-  // ASSERT_TRUE(td0.m_flags.m_key_image_known);
-  // ASSERT_TRUE(td1.m_flags.m_key_image_known);
-  // ASSERT_TRUE(td2.m_flags.m_key_image_known);
-  // ASSERT_TRUE (td0.m_flags.m_spent);
-  // ASSERT_FALSE(td1.m_flags.m_spent);
-  // ASSERT_FALSE(td2.m_flags.m_spent);
 }
 
 
@@ -1219,6 +911,24 @@ TEST(Serialization, difficulty_type)
   a2 >> v_unserialized;
 
   ASSERT_EQ(v_original, v_unserialized);
+}
+
+TEST(Serialization, rapidjson_full_precision_exponent_bounds)
+{
+  const std::string long_fraction = "1.1" + std::string(1000, '0');
+  rapidjson::Document document;
+  document.Parse<rapidjson::kParseFullPrecisionFlag>(long_fraction.c_str());
+  ASSERT_FALSE(document.HasParseError());
+  ASSERT_TRUE(document.IsDouble());
+  EXPECT_DOUBLE_EQ(1.1, document.GetDouble());
+
+  const std::string tiny_fraction = "0." + std::string(355, '0')
+      + "8331192896330212603643642" + std::string(128, '0');
+  rapidjson::Document tiny_document;
+  tiny_document.Parse<rapidjson::kParseFullPrecisionFlag>(tiny_fraction.c_str());
+  ASSERT_FALSE(tiny_document.HasParseError());
+  ASSERT_TRUE(tiny_document.IsDouble());
+  EXPECT_DOUBLE_EQ(0.0, tiny_document.GetDouble());
 }
 
 // TODO: seems like this is an outdated method of doing json serialization

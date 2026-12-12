@@ -320,6 +320,69 @@ TEST(fix_main_security, native_ringct_dimensions_and_spend_authority)
   }
 }
 
+namespace
+{
+bool known_security_test_asset(const void*, const std::string& asset_type)
+{
+  return asset_type == "salYAHU";
+}
+
+cryptonote::transaction make_asset_flow_test_transaction(
+    const std::string& source_asset, const std::string& destination_asset,
+    const std::string& output_asset)
+{
+  cryptonote::transaction tx;
+  tx.version = TRANSACTION_VERSION_ENABLE_TOKENS;
+  tx.type = cryptonote::transaction_type::TRANSFER;
+  tx.source_asset_type = source_asset;
+  tx.destination_asset_type = destination_asset;
+  tx.rct_signatures.type = rct::RCTTypeSalviumOne;
+
+  cryptonote::txin_to_key input;
+  input.asset_type = source_asset;
+  tx.vin.emplace_back(std::move(input));
+
+  for (unsigned i = 0; i < 2; ++i)
+  {
+    cryptonote::txout_to_carrot_v1 target;
+    target.key = rct::rct2pk(rct::pkGen());
+    target.asset_type = output_asset;
+    tx.vout.push_back(cryptonote::tx_out{0, target});
+  }
+  tx.rct_signatures.ecdhInfo.resize(tx.vout.size());
+  tx.rct_signatures.outPk.resize(tx.vout.size());
+  return tx;
+}
+}
+
+TEST(fix_main_security, hf14_rejects_cross_asset_output_minting)
+{
+  cryptonote::txrules::validation_env env;
+  env.hf = HF_VERSION_AUDIT_RECONCILIATION;
+  env.height = HF14_MAINNET_HEIGHT;
+  env.mode = cryptonote::txrules::validation_mode::block;
+  env.nettype = cryptonote::MAINNET;
+  env.token_state.asset_exists = &known_security_test_asset;
+
+  const auto& rules = cryptonote::txrules::rules_for_hf(env.hf);
+  std::string reason;
+
+  auto token_to_native = make_asset_flow_test_transaction("salYAHU", "salYAHU", "SAL1");
+  auto context = cryptonote::txrules::analyze_tx(token_to_native, env);
+  EXPECT_FALSE(cryptonote::txrules::validate_tx_against_rules(
+      token_to_native, context, rules, env, &reason));
+
+  auto native_to_token = make_asset_flow_test_transaction("SAL1", "SAL1", "salYAHU");
+  context = cryptonote::txrules::analyze_tx(native_to_token, env);
+  EXPECT_FALSE(cryptonote::txrules::validate_tx_against_rules(
+      native_to_token, context, rules, env, &reason));
+
+  auto valid_token_transfer = make_asset_flow_test_transaction("salYAHU", "salYAHU", "salYAHU");
+  context = cryptonote::txrules::analyze_tx(valid_token_transfer, env);
+  EXPECT_TRUE(cryptonote::txrules::validate_tx_against_rules(
+      valid_token_transfer, context, rules, env, &reason)) << reason;
+}
+
 TEST(fix_main_security, block_reverifies_pooled_transaction_semantics)
 {
   using cryptonote::relay_method;

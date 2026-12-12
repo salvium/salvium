@@ -98,6 +98,7 @@ set(unit_tests_sources
   test_peerlist.cpp
   test_protocol_pack.cpp
   threadpool.cpp
+  transaction_limits.cpp
   tx_construction_helpers.cpp
   tx_proof.cpp
   hardfork.cpp
