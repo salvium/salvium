@@ -20,17 +20,17 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.ccache
           key: unit-ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: unit-ccache-${{ runner.os }}-
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             contrib/depends/built
@@ -68,7 +68,7 @@ jobs:
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build focused tests
-        run: cmake --build build/ci-debug --target unit_tests block_weight hash-target-tests fix_main_security_tests daemon
+        run: cmake --build build/ci-debug --target unit_tests block_weight hash-target-tests hash-tests fix_main_security_tests daemon
 
       - name: run focused tests
         run: ctest --test-dir build/ci-debug --output-on-failure -R "unit_tests|block_weight|hash|fix_main_security|fixed_difficulty"
@@ -80,11 +80,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             contrib/depends/built
