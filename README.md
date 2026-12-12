@@ -1,6 +1,6 @@
-# Salvium One v1.1.3
+# Salvium One v1.2.0
 
-Copyright (c) 2023-2025, Salvium
+Copyright (c) 2023-2026, Salvium
 Portions Copyright (c) 2014-2023, The Monero Project
 Portions Copyright (c) 2012-2013 The Cryptonote developers.
 
@@ -179,7 +179,7 @@ invokes cmake commands as needed.
 
     ```bash
     cd salvium
-    git checkout v1.1.3
+    git checkout v1.2.0
     make
     ```
 
@@ -258,7 +258,7 @@ Tested on a Raspberry Pi Zero with a clean install of minimal Raspbian Stretch (
     ```bash
     git clone https://github.com/salvium/salvium
     cd salvium
-    git checkout v1.1.3
+    git checkout v1.2.0
     ```
 
 * Build:
@@ -377,10 +377,10 @@ application.
     cd salvium
     ```
 
-* If you would like a specific [version/tag](https://github.com/salvium/salvium/tags), do a git checkout for that version. eg. 'v1.1.3'. If you don't care about the version and just want binaries from master, skip this step:
+* If you would like a specific [version/tag](https://github.com/salvium/salvium/tags), do a git checkout for that version. eg. 'v1.2.0'. If you don't care about the version and just want binaries from master, skip this step:
 
     ```bash
-    git checkout v1.1.3
+    git checkout v1.2.0
     ```
 
 * If you are on a 64-bit system, run:
