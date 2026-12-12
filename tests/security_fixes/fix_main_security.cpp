@@ -16,6 +16,9 @@
 #include "wallet/tx_builder.h"
 #include "wallet/wallet2.h"
 
+#include <limits>
+#include <utility>
+
 namespace tools::wallet
 {
 bool get_address_openings_x_y(
@@ -25,6 +28,24 @@ bool get_address_openings_x_y(
   crypto::secret_key& x_out,
   crypto::secret_key& y_out);
 }
+
+class wallet_accessor_test
+{
+public:
+  static void set_transfers(tools::wallet2& wallet,
+      tools::wallet2::transfer_container transfers)
+  {
+    wallet.m_transfers = std::move(transfers);
+    wallet.m_transfers_indices.clear();
+    for (size_t i = 0; i < wallet.m_transfers.size(); ++i)
+      wallet.m_transfers_indices[wallet.m_transfers[i].asset_type].insert(i);
+  }
+
+  static void rebuild_locked_coins(tools::wallet2& wallet)
+  {
+    wallet.rebuild_locked_coins();
+  }
+};
 
 namespace
 {
@@ -91,6 +112,30 @@ rct::rctSig make_native_signature(const bool carrot, const bool valid_spend_auth
         value.p.pseudoOuts[0], 7, device)
     };
   return value;
+}
+
+tools::wallet2::transfer_details make_stake_balance_output(
+    const uint64_t amount, const cryptonote::transaction_type type,
+    const uint32_t account)
+{
+  tools::wallet2::transfer_details output{};
+  output.m_block_height = 1;
+  output.m_tx.version = 2;
+  output.m_tx.type = type;
+  output.m_tx.source_asset_type = "SAL1";
+  output.m_tx.destination_asset_type = "SAL1";
+  output.m_txid = crypto::rand<crypto::hash>();
+  output.m_internal_output_index = 0;
+  output.m_td_origin_idx = std::numeric_limits<uint64_t>::max();
+  output.m_amount = amount;
+  output.m_rct = true;
+  output.m_subaddr_index = {account, 0};
+  output.asset_type = "SAL1";
+  cryptonote::txout_to_carrot_v1 target{};
+  target.key = rct::rct2pk(rct::pkGen());
+  target.asset_type = "SAL1";
+  output.m_tx.vout.push_back(cryptonote::tx_out{amount, target});
+  return output;
 }
 }
 
@@ -195,6 +240,28 @@ TEST(fix_main_security, wallet_construction_bounds)
   EXPECT_ANY_THROW(tools::wallet::get_address_openings_x_y(tx, source, wallet, x, y));
   EXPECT_ANY_THROW(tools::wallet::make_carrot_transaction_proposals_wallet2_transfer(
     wallet, {}, 1, 1, {}, cryptonote::transaction_type::TRANSFER, 0, {}, {}, 0));
+}
+
+TEST(fix_main_security, matured_stake_rebuild_removes_stale_principal)
+{
+  constexpr uint32_t account = 1;
+  auto stake = make_stake_balance_output(
+    5 * COIN, cryptonote::transaction_type::STAKE, account);
+  stake.m_tx.amount_burnt = 15 * COIN;
+
+  tools::wallet2 wallet;
+  wallet_accessor_test::set_transfers(wallet, {stake});
+  wallet_accessor_test::rebuild_locked_coins(wallet);
+  ASSERT_EQ(20 * COIN, wallet.balance(account, "SAL1", false));
+
+  auto payout = make_stake_balance_output(
+    16 * COIN, cryptonote::transaction_type::PROTOCOL, account);
+  payout.m_td_origin_idx = 0;
+  wallet_accessor_test::set_transfers(wallet, {stake, payout});
+
+  ASSERT_EQ(36 * COIN, wallet.balance(account, "SAL1", false));
+  wallet_accessor_test::rebuild_locked_coins(wallet);
+  EXPECT_EQ(21 * COIN, wallet.balance(account, "SAL1", false));
 }
 
 TEST(fix_main_security, native_ringct_dimensions_and_spend_authority)
