@@ -1623,14 +1623,15 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
   case HF_VERSION_ENABLE_TOKENS:
   case HF_VERSION_REJECT_CLEARTEXT_AMOUNTS:
   case HF_VERSION_REJECT_POISONED_REFS:
-    // HF11-13: block reward split is 60% miner + 25% treasury + 15% staker (amount_burnt)
+  case HF_VERSION_AUDIT_RECONCILIATION:
+    // HF11-HF14: block reward split is 60% miner + 25% treasury + 15% staker (amount_burnt)
     if (already_generated_coins != 0) {
 
       // Validate treasury share: one output must equal block_reward * 25 / 100
       uint64_t expected_treasury_block_reward = money_in_use * BLOCK_REWARD_TREASURY_PCT / 100;
       // Validate staker share: amount_burnt == block_reward * 15 / 100
       uint64_t expected_staker_block_reward = (money_in_use - expected_treasury_block_reward) * BLOCK_REWARD_STAKER_PCT / 100;
-      if (expected_staker_block_reward != b.miner_tx.amount_burnt) { MERROR("miner_transaction has incorrect amount_burnt for HF11 (expected " << expected_staker_block_reward << ", got " << b.miner_tx.amount_burnt << ")"); return false; }
+      if (expected_staker_block_reward != b.miner_tx.amount_burnt) { MERROR("miner_transaction has incorrect amount_burnt for HF11+ (expected " << expected_staker_block_reward << ", got " << b.miner_tx.amount_burnt << ")"); return false; }
 
       // treasury_destination
       address_parse_info treasury_addr_info;
@@ -1708,40 +1709,6 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
         }
       }
       if (!found_treasury_block_reward) { MERROR("miner_tx missing treasury output with expected amount " << expected_treasury_block_reward); return false; }
-    }
-    break;
-  case HF_VERSION_AUDIT_RECONCILIATION:
-    // HF14: 80% miner, 20% staker, with no ordinary treasury allocation.
-    if (already_generated_coins != 0) {
-      const uint64_t expected_staker_block_reward =
-        money_in_use * BLOCK_REWARD_HF14_STAKER_PCT / 100;
-      if (b.miner_tx.amount_burnt != expected_staker_block_reward) {
-        MERROR("miner_transaction has incorrect amount_burnt for HF14 (expected "
-          << expected_staker_block_reward << ", got " << b.miner_tx.amount_burnt << ")");
-        return false;
-      }
-
-      const uint64_t expected_miner_block_reward = money_in_use - expected_staker_block_reward;
-      size_t ordinary_reward_outputs = 0;
-      for (size_t i = 0; i < b.miner_tx.vout.size(); ++i) {
-        if (treasury_payout_exists && i == treasury_index_in_tx_outputs)
-          continue;
-        const auto* output = boost::get<txout_to_carrot_v1>(&b.miner_tx.vout[i].target);
-        if (!output || output->asset_type != "SAL1") {
-          MERROR("HF14 miner reward output is not SAL1 Carrot");
-          return false;
-        }
-        ++ordinary_reward_outputs;
-        if (b.miner_tx.vout[i].amount != expected_miner_block_reward) {
-          MERROR("HF14 miner reward has incorrect amount (expected "
-            << expected_miner_block_reward << ", got " << b.miner_tx.vout[i].amount << ")");
-          return false;
-        }
-      }
-      if (ordinary_reward_outputs != 1) {
-        MERROR("HF14 miner transaction must contain exactly one ordinary reward output");
-        return false;
-      }
     }
     break;
   default:

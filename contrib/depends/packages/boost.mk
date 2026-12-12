@@ -49,5 +49,6 @@ endef
 define $(package)_stage_cmds
   mkdir -p $($(package)_staging_prefix_dir)/include $($(package)_staging_prefix_dir)/lib && \
   cp -a boost $($(package)_staging_prefix_dir)/include/ && \
+  cp -a stage/lib/cmake $($(package)_staging_prefix_dir)/lib/ && \
   find stage/lib -maxdepth 1 -type f -name '*.a' -exec cp -a '{}' $($(package)_staging_prefix_dir)/lib/ \;
 endef

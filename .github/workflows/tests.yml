@@ -30,22 +30,37 @@ jobs:
           key: unit-ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: unit-ccache-${{ runner.os }}-
 
+      - uses: actions/cache@v4
+        with:
+          path: |
+            contrib/depends/built
+            contrib/depends/sources
+          key: test-security-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
+          restore-keys: test-security-deps-${{ runner.os }}-
+
       - name: install dependencies
         run: |
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev libzmq3-dev libunbound-dev \
+            build-essential cmake pkg-config libssl-dev libzmq3-dev \
             libsodium-dev libunwind-dev liblzma-dev libreadline-dev libexpat1-dev \
             libpgm-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev \
             protobuf-compiler libudev-dev libboost-all-dev python3 ccache gperf \
-            libtool autotools-dev automake bsdmainutils git ca-certificates
+            libtool autotools-dev automake bsdmainutils git curl ca-certificates
+
+      - name: prepare pinned security dependencies
+        run: make -j2 pinned-security-deps
 
       - name: configure debug tests
         run: |
           ccache --max-size=300M
+          SECURITY_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/security"
           cmake -S . -B build/ci-debug \
             -D BUILD_TESTS=ON \
             -D CMAKE_BUILD_TYPE=Debug \
+            -D OPENSSL_ROOT_DIR="$SECURITY_PREFIX" \
+            -D OPENSSL_USE_STATIC_LIBS=TRUE \
+            -D UNBOUND_ROOT="$SECURITY_PREFIX" \
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build focused tests
@@ -65,22 +80,37 @@ jobs:
         with:
           submodules: recursive
 
+      - uses: actions/cache@v4
+        with:
+          path: |
+            contrib/depends/built
+            contrib/depends/sources
+          key: asan-security-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
+          restore-keys: asan-security-deps-${{ runner.os }}-
+
       - name: install dependencies
         run: |
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev libzmq3-dev libunbound-dev \
+            build-essential cmake pkg-config libssl-dev libzmq3-dev \
             libsodium-dev libunwind-dev liblzma-dev libreadline-dev libexpat1-dev \
             libpgm-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev \
             protobuf-compiler libudev-dev libboost-all-dev python3 gperf \
-            libtool autotools-dev automake bsdmainutils git ca-certificates
+            libtool autotools-dev automake bsdmainutils git curl ca-certificates
+
+      - name: prepare pinned security dependencies
+        run: make -j2 pinned-security-deps
 
       - name: configure asan tests
         run: |
+          SECURITY_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/security"
           cmake -S . -B build/ci-asan \
             -D BUILD_TESTS=ON \
             -D SANITIZE=ON \
             -D CMAKE_BUILD_TYPE=Debug \
+            -D OPENSSL_ROOT_DIR="$SECURITY_PREFIX" \
+            -D OPENSSL_USE_STATIC_LIBS=TRUE \
+            -D UNBOUND_ROOT="$SECURITY_PREFIX" \
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build asan unit tests

@@ -72,7 +72,7 @@ const hardfork_t mainnet_hard_forks[] = {
   // version 13 Reject poisoned refs + rct ring index realign - starts from block 521425 on or about 1st July 2026. No fork voting occurs for the v13 fork.
   {13, 521425, 0, 1782766500 },
 
-  // version 14 consensus hardening and updated block reward allocation. No fork voting occurs.
+  // version 14 consensus hardening and updated treasury address. No fork voting occurs.
   {HF_VERSION_AUDIT_RECONCILIATION, HF14_MAINNET_HEIGHT, 0, 1797811200 },
 };
 const size_t num_mainnet_hard_forks = sizeof(mainnet_hard_forks) / sizeof(mainnet_hard_forks[0]);

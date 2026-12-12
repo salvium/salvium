@@ -94,19 +94,9 @@
 
 #define CREATE_TOKEN_LOCK_PERIOD                        10
 
-// HF11 block reward split
+// HF11+ block reward split. A later dedicated fork may replace this allotment.
 #define BLOCK_REWARD_TREASURY_PCT                       25  // to treasury, 21600-block unlock
 #define BLOCK_REWARD_STAKER_PCT                         20  // to stakers via yield
-
-// HF14 block reward split. The miner receives the rounding remainder so the
-// complete reward is conserved without an ordinary treasury allocation.
-#define BLOCK_REWARD_HF14_MINER_PCT                     80
-#define BLOCK_REWARD_HF14_STAKER_PCT                    20
-#define BLOCK_REWARD_HF14_TREASURY_PCT                  0
-
-#if BLOCK_REWARD_HF14_MINER_PCT + BLOCK_REWARD_HF14_STAKER_PCT + BLOCK_REWARD_HF14_TREASURY_PCT != 100
-#error "HF14 block reward percentages must total 100"
-#endif
 
 #define DIFFICULTY_TARGET_V2                            120  // seconds
 #define DIFFICULTY_TARGET_V1                            60  // seconds - before first fork

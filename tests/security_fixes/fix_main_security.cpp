@@ -16,6 +16,7 @@
 #include "wallet/tx_builder.h"
 #include "wallet/wallet2.h"
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -162,7 +163,7 @@ TEST(fix_main_security, empty_tree_hash_is_null)
   EXPECT_EQ(root, crypto::null_hash);
 }
 
-TEST(fix_main_security, hf14_schedule_and_reward)
+TEST(fix_main_security, hf14_schedule_preserves_reward_allotment)
 {
   EXPECT_EQ(uint64_t{643000}, HF14_MAINNET_HEIGHT);
   ASSERT_GT(num_mainnet_hard_forks, 0u);
@@ -179,16 +180,54 @@ TEST(fix_main_security, hf14_schedule_and_reward)
     HF14_MAINNET_HEIGHT, 300000, PREMINE_AMOUNT, 1000, 123456789,
     miner.get_keys().m_account_address, reward_key, tx, cryptonote::MAINNET,
     {}, {}, 999, HF_VERSION_AUDIT_RECONCILIATION));
-  EXPECT_EQ(80, BLOCK_REWARD_HF14_MINER_PCT);
-  EXPECT_EQ(20, BLOCK_REWARD_HF14_STAKER_PCT);
-  EXPECT_EQ(0, BLOCK_REWARD_HF14_TREASURY_PCT);
-  ASSERT_EQ(1u, tx.vout.size());
-  const auto* target = boost::get<cryptonote::txout_to_carrot_v1>(&tx.vout.front().target);
-  ASSERT_NE(nullptr, target);
-  EXPECT_EQ("SAL1", target->asset_type);
-  const uint64_t total_reward = tx.vout.front().amount + tx.amount_burnt;
-  EXPECT_EQ(total_reward * BLOCK_REWARD_HF14_STAKER_PCT / 100, tx.amount_burnt);
-  EXPECT_EQ(total_reward - tx.amount_burnt, tx.vout.front().amount);
+  ASSERT_EQ(2u, tx.vout.size());
+  uint64_t ordinary_output_total = 0;
+  std::vector<uint64_t> output_amounts;
+  for (const auto& output : tx.vout)
+  {
+    const auto* target = boost::get<cryptonote::txout_to_carrot_v1>(&output.target);
+    ASSERT_NE(nullptr, target);
+    EXPECT_EQ("SAL1", target->asset_type);
+    ordinary_output_total += output.amount;
+    output_amounts.push_back(output.amount);
+  }
+
+  const uint64_t total_reward = ordinary_output_total + tx.amount_burnt;
+  const uint64_t expected_treasury = total_reward * BLOCK_REWARD_TREASURY_PCT / 100;
+  const uint64_t expected_stake =
+    (total_reward - expected_treasury) * BLOCK_REWARD_STAKER_PCT / 100;
+  const uint64_t expected_miner = total_reward - expected_treasury - expected_stake;
+  EXPECT_EQ(expected_stake, tx.amount_burnt);
+
+  std::sort(output_amounts.begin(), output_amounts.end());
+  std::vector<uint64_t> expected_outputs{expected_miner, expected_treasury};
+  std::sort(expected_outputs.begin(), expected_outputs.end());
+  EXPECT_EQ(expected_outputs, output_amounts);
+
+  cryptonote::address_parse_info treasury_address;
+  ASSERT_TRUE(cryptonote::get_account_address_from_str(treasury_address, cryptonote::MAINNET,
+    ::config::TREASURY_ADDRESS_CARROT_HF14));
+  carrot::CarrotDestinationV1 treasury_destination;
+  carrot::make_carrot_main_address_v1(treasury_address.address.m_spend_public_key,
+    treasury_address.address.m_view_public_key, treasury_destination);
+  const carrot::CarrotPaymentProposalV1 treasury_proposal{
+    .destination = treasury_destination,
+    .amount = expected_treasury,
+    .asset_type = "SAL1",
+    .randomness = cryptonote::get_deterministic_treasury_anchor_from_height(HF14_MAINNET_HEIGHT)
+  };
+  carrot::CarrotCoinbaseEnoteV1 expected_treasury_enote;
+  carrot::get_coinbase_output_proposal_v1(
+    treasury_proposal, HF14_MAINNET_HEIGHT, expected_treasury_enote);
+
+  bool found_new_treasury_allotment = false;
+  for (const auto& output : tx.vout)
+  {
+    const auto& target = boost::get<cryptonote::txout_to_carrot_v1>(output.target);
+    if (output.amount == expected_treasury && target.key == expected_treasury_enote.onetime_address)
+      found_new_treasury_allotment = true;
+  }
+  EXPECT_TRUE(found_new_treasury_allotment);
 
   const auto& hf14_rules = cryptonote::txrules::rules_for_hf(HF_VERSION_AUDIT_RECONCILIATION);
   EXPECT_EQ(HF_VERSION_AUDIT_RECONCILIATION, hf14_rules.hf_version);

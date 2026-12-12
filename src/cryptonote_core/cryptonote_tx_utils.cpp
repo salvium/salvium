@@ -489,13 +489,9 @@ namespace cryptonote
         CHECK_AND_ASSERT_THROW_MES(miner_destination.payment_id == carrot::null_payment_id,
                                    "construct_miner_tx: integrated addresses are not allowed in miner transactions");
 
-        const bool hf14_reward_split = hard_fork_version >= HF_VERSION_AUDIT_RECONCILIATION;
-        const bool include_treasury_reward =
-          hard_fork_version >= HF_VERSION_ENABLE_TOKENS && !hf14_reward_split;
+        const bool include_treasury_reward = hard_fork_version >= HF_VERSION_ENABLE_TOKENS;
         uint64_t treasury_reward = include_treasury_reward ? (block_reward * BLOCK_REWARD_TREASURY_PCT / 100) : 0;
-        uint64_t stake_reward = hf14_reward_split
-          ? (block_reward * BLOCK_REWARD_HF14_STAKER_PCT / 100)
-          : (block_reward - treasury_reward) * BLOCK_REWARD_STAKER_PCT / 100;
+        uint64_t stake_reward = (block_reward - treasury_reward) * BLOCK_REWARD_STAKER_PCT / 100;
         uint64_t miner_reward = (block_reward - treasury_reward - stake_reward);
 
         //miner enote
@@ -506,7 +502,7 @@ namespace cryptonote
           .randomness = carrot::gen_janus_anchor()
         };
 
-        // Determine number of enotes: miner + pre-HF14 treasury reward + optional scheduled issuance.
+        // Determine number of enotes: miner + treasury reward + optional scheduled issuance.
         size_t num_enotes = 1;
         if (include_treasury_reward) num_enotes++;
         if (treasury_payout_exists) num_enotes++; 
@@ -518,7 +514,7 @@ namespace cryptonote
         
         size_t enote_idx = 1;
 
-        // Add the historical treasury reward enote for HF11-HF13.
+        // Add the treasury reward enote for HF11+.
         if (include_treasury_reward) {
 
           //treasury address for HF11+ block reward split
