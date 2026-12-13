@@ -203,6 +203,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     environment: release
+    permissions:
+      contents: write
     steps:
     - name: download release archives
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -228,3 +230,25 @@ jobs:
           aws s3 cp "$archive" "s3://${{ vars.S3_BUCKET }}/$(basename "$archive")" --acl public-read
           aws s3 cp "$archive.sha256" "s3://${{ vars.S3_BUCKET }}/$(basename "$archive").sha256" --acl public-read
         done
+
+    - name: publish GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        files=(
+          salvium-${GITHUB_REF_NAME//\//-}-*.zip
+          salvium-${GITHUB_REF_NAME//\//-}-*.zip.sha256
+        )
+        test "${#files[@]}" -eq 10
+        if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+        else
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Salvium CLI ${GITHUB_REF_NAME}" \
+            --generate-notes
+        fi
