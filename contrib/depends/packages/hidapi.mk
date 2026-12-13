@@ -4,7 +4,7 @@ $(package)_download_path=https://github.com/libusb/hidapi/archive/refs/tags
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
 $(package)_sha256_hash=bc599d295792fe515778f19ce86a49760b0ea5fc114e5258245d470609632bbf
 $(package)_linux_dependencies=libusb eudev
-$(package)_patches=missing_win_include.patch mingw_cancelioex.patch
+$(package)_patches=mingw_cancelioex.patch
 
 define $(package)_set_vars
   $(package)_build_jobs=$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
@@ -25,7 +25,6 @@ define $(package)_set_vars
 endef
 
 define $(package)_preprocess_cmds
-  patch -p1 < $($(package)_patch_dir)/missing_win_include.patch && \
   patch -p1 < $($(package)_patch_dir)/mingw_cancelioex.patch
 endef
 

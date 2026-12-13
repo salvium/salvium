@@ -31,7 +31,6 @@ jobs:
   build-cross:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
-    continue-on-error: ${{ matrix.toolchain.release != true }}
     env:
       CCACHE_TEMPDIR: /tmp/.ccache-temp
     strategy:
@@ -167,7 +166,7 @@ jobs:
 
     - name: upload release archive
       if: ${{ matrix.toolchain.release == true }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: release-archive-${{ matrix.toolchain.archive_suffix }}
         if-no-files-found: error
@@ -183,13 +182,13 @@ jobs:
     environment: release
     steps:
     - name: download release archives
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         pattern: release-archive-*
         merge-multiple: true
 
     - name: configure aws credentials
-      uses: aws-actions/configure-aws-credentials@v4
+      uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
