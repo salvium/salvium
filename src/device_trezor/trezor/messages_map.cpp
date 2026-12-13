@@ -113,11 +113,15 @@ namespace trezor
   }
 
   messages::MessageType MessageMapper::get_message_wire_number(const google::protobuf::Message * msg){
-    return MessageMapper::get_message_wire_number(msg->GetDescriptor()->name());
+    const auto descriptor_name = msg->GetDescriptor()->name();
+    return MessageMapper::get_message_wire_number(
+        std::string(descriptor_name.data(), descriptor_name.size()));
   }
 
   messages::MessageType MessageMapper::get_message_wire_number(const google::protobuf::Message & msg){
-    return MessageMapper::get_message_wire_number(msg.GetDescriptor()->name());
+    const auto descriptor_name = msg.GetDescriptor()->name();
+    return MessageMapper::get_message_wire_number(
+        std::string(descriptor_name.data(), descriptor_name.size()));
   }
 
   messages::MessageType MessageMapper::get_message_wire_number(const std::string & msg_name){
