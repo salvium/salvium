@@ -35,6 +35,7 @@
 #include "cryptonote_core/i_core_events.h"
 #include "cryptonote_protocol/cryptonote_protocol_handler.h"
 #include "cryptonote_protocol/cryptonote_protocol_handler.inl"
+#include "carrot_core/account.h"
 #include "unit_tests_utils.h"
 #include <condition_variable>
 
@@ -319,6 +320,10 @@ TEST(ban, file_banlist)
     boost::program_options::command_line_parser({
       "--data-dir",
       node_dir.string(),
+      "--p2p-bind-ip",
+      "127.0.0.2",
+      "--p2p-bind-port",
+      "0",
       "--ban-list",
       (unit_test::data_dir / "node" / "banlist_1.txt").string()
     }).options([]{
@@ -487,52 +492,27 @@ TEST(cryptonote_protocol_handler, race_condition)
   struct span {
     using blocks = epee::span<const block_t>;
   };
-  auto get_block_template = [](
+  carrot::carrot_and_legacy_account miner_account;
+  miner_account.generate();
+  const cryptonote::account_public_address miner_cryptonote_address = miner_account.get_keys().m_account_address;
+  const cryptonote::account_public_address miner_carrot_address = miner_account.get_keys().m_carrot_main_address;
+  auto get_block_template = [&miner_cryptonote_address, &miner_carrot_address](
     core_t &core,
     block_t &block,
     diff_t &diff,
     reward_t &reward
   ){
+    uint64_t height = 0;
+    uint64_t seed_height = 0;
+    crypto::hash seed_hash{};
+    crypto::public_key miner_reward_tx_key{};
     auto &storage = core.get_blockchain_storage();
-    const auto height = storage.get_current_blockchain_height();
-    const auto hardfork = storage.get_current_hard_fork_version();
-    block.major_version = hardfork;
-    block.minor_version = storage.get_ideal_hard_fork_version();
-    block.prev_id = storage.get_tail_id();
-    auto &db = storage.get_db();
-    block.timestamp = db.get_top_block_timestamp();
+    const uint8_t hard_fork = storage.get_current_hard_fork_version();
+    const auto &miner_address = hard_fork >= HF_VERSION_CARROT
+      ? miner_carrot_address : miner_cryptonote_address;
+    ASSERT_TRUE(core.get_block_template(block, miner_address, diff, height, reward,
+      {}, seed_height, seed_hash, miner_reward_tx_key));
     block.nonce = 0xACAB;
-    block.miner_tx.vin.clear();
-    block.miner_tx.vout.clear();
-    block.miner_tx.extra.clear();
-    block.miner_tx.version = 2;
-    block.miner_tx.type = cryptonote::transaction_type::MINER;
-    block.miner_tx.unlock_time = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
-    block.miner_tx.vin.push_back(cryptonote::txin_gen{height});
-    cryptonote::add_tx_pub_key_to_extra(block.miner_tx, {});
-    cryptonote::get_block_reward(
-      db.get_block_weight(height - 1),
-      {},
-      db.get_block_already_generated_coins(height - 1),
-      reward,
-      hardfork
-    );
-    block.miner_tx.amount_burnt = reward/5; // avoid no staking reward error
-    reward -= block.miner_tx.amount_burnt;
-    cryptonote::txout_to_key out; out.asset_type = "SAL";
-    block.miner_tx.vout.push_back(cryptonote::tx_out{reward, out});
-
-    // set protocol tx
-    block.protocol_tx.vin.clear();
-    block.protocol_tx.vout.clear();
-    block.protocol_tx.extra.clear();
-    block.protocol_tx.version = (height > 0) ? 2 : 1;
-    block.protocol_tx.type = cryptonote::transaction_type::PROTOCOL;
-    block.protocol_tx.unlock_time = CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW;
-    block.protocol_tx.vin.push_back(cryptonote::txin_gen{height});
-    cryptonote::add_tx_pub_key_to_extra(block.protocol_tx, {});
-
-    diff = storage.get_difficulty_for_next_block();
   };
   struct stat {
     struct chain {
@@ -757,6 +737,7 @@ TEST(cryptonote_protocol_handler, race_condition)
             (dir / "main").string(),
             "--disable-dns-checkpoints",
             "--check-updates=disabled",
+            "--regtest",
             "--fixed-difficulty=1",
             "--block-sync-size=1",
             "--db-sync-mode=fastest:async:50000",
@@ -784,6 +765,7 @@ TEST(cryptonote_protocol_handler, race_condition)
             (dir / "alt").string(),
             "--disable-dns-checkpoints",
             "--check-updates=disabled",
+            "--regtest",
             "--fixed-difficulty=1",
             "--block-sync-size=1",
             "--db-sync-mode=fastest:async:50000",

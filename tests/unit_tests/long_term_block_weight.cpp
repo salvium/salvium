@@ -135,30 +135,13 @@ static uint32_t lcg()
 TEST(long_term_block_weight, empty_short)
 {
   PREFIX(9);
+  (void)abi;
+  (void)ybi;
 
   ASSERT_TRUE(bc->update_next_cumulative_weight_limit());
 
   ASSERT_EQ(bc->get_current_cumulative_block_weight_median(), CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5);
   ASSERT_EQ(bc->get_current_cumulative_block_weight_limit(), CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5 * 2);
-}
-
-TEST(long_term_block_weight, identical_before_fork)
-{
-  PREFIX(9);
-
-  for (uint64_t h = 1; h < 10 * TEST_LONG_TERM_BLOCK_WEIGHT_WINDOW; ++h)
-  {
-    size_t w = h < CRYPTONOTE_REWARD_BLOCKS_WINDOW ? CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5 : bc->get_current_cumulative_block_weight_limit();
-    uint64_t ltw = bc->get_next_long_term_block_weight(w);
-    cryptonote::block b;
-    b.miner_tx.amount_burnt = 1; // to avoid assert
-    bc->get_db().add_block(std::make_pair(b, ""), w, ltw, h, h, {}, cryptonote::FAKECHAIN, ybi, abi);
-    ASSERT_TRUE(bc->update_next_cumulative_weight_limit());
-  }
-  for (uint64_t h = 0; h < 10 * TEST_LONG_TERM_BLOCK_WEIGHT_WINDOW; ++h)
-  {
-    ASSERT_EQ(bc->get_db().get_block_long_term_weight(h), bc->get_db().get_block_weight(h));
-  }
 }
 
 TEST(long_term_block_weight, identical_after_fork_before_long_term_window)

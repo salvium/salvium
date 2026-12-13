@@ -73,6 +73,16 @@ DISABLE_VS_WARNINGS(4355)
 
 namespace cryptonote
 {
+  bool should_verify_incoming_tx_semantics(const relay_method tx_relay,
+                                           const bool already_have,
+                                           const bool already_in_blockchain)
+  {
+    if (already_in_blockchain)
+      return false;
+
+    return !already_have || tx_relay == relay_method::block;
+  }
+
   const command_line::arg_descriptor<bool, false> arg_testnet_on  = {
     "testnet"
   , "Run on testnet. The wallet must be launched with --testnet flag."
@@ -479,6 +489,13 @@ namespace cryptonote
     CHECK_AND_ASSERT_MES(r, false, "Failed to handle command line");
     m_disable_dns_checkpoints |= not allow_dns;
 
+    const difficulty_type fixed_difficulty = command_line::get_arg(vm, arg_fixed_difficulty);
+    if (fixed_difficulty != 0 && m_nettype != FAKECHAIN)
+    {
+      MERROR("--fixed-difficulty is restricted to --regtest and internal fakechain tests");
+      return false;
+    }
+
     std::string db_sync_mode = command_line::get_arg(vm, cryptonote::arg_db_sync_mode);
     bool db_salvage = command_line::get_arg(vm, cryptonote::arg_db_salvage) != 0;
     bool fast_sync = command_line::get_arg(vm, arg_fast_block_sync) != 0;
@@ -683,8 +700,10 @@ namespace cryptonote
       regtest_hard_forks,
       0
     };
-    const difficulty_type fixed_difficulty = command_line::get_arg(vm, arg_fixed_difficulty);
-    r = m_blockchain_storage.init(db.release(), m_nettype, m_offline, regtest ? &regtest_test_options : test_options, fixed_difficulty, get_checkpoints);
+    const cryptonote::test_options* selected_test_options = test_options != nullptr
+      ? test_options
+      : regtest ? &regtest_test_options : nullptr;
+    r = m_blockchain_storage.init(db.release(), m_nettype, m_offline, selected_test_options, fixed_difficulty, get_checkpoints);
     CHECK_AND_ASSERT_MES(r, false, "Failed to initialize blockchain storage");
 
     r = m_mempool.init(max_txpool_weight, m_nettype == FAKECHAIN);
@@ -1096,6 +1115,7 @@ namespace cryptonote
       return false;
     it = tx_blobs.begin();
     std::vector<bool> already_have(tx_blobs.size(), false);
+    std::vector<bool> already_in_blockchain(tx_blobs.size(), false);
     for (size_t i = 0; i < tx_blobs.size(); i++, ++it) {
       if (!results[i].res)
         continue;
@@ -1108,6 +1128,7 @@ namespace cryptonote
       {
         LOG_PRINT_L2("tx " << results[i].hash << " already have transaction in blockchain");
         already_have[i] = true;
+        already_in_blockchain[i] = true;
       }
       else
       {
@@ -1131,7 +1152,8 @@ namespace cryptonote
     std::vector<tx_verification_batch_info> tx_info;
     tx_info.reserve(tx_blobs.size());
     for (size_t i = 0; i < tx_blobs.size(); i++) {
-      if (!results[i].res || already_have[i])
+      if (!results[i].res ||
+          !should_verify_incoming_tx_semantics(tx_relay, already_have[i], already_in_blockchain[i]))
         continue;
       tx_info.push_back({&results[i].tx, results[i].hash, tvc[i], results[i].res});
     }

@@ -29,7 +29,12 @@
 #include "unit_tests_utils.h"
 #include "gtest/gtest.h"
 
+#include <boost/filesystem.hpp>
 #include <cctype>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/resource.h>
+#endif
 
 #include "file_io_utils.h"
 #include "wallet/wallet2.h"
@@ -38,17 +43,87 @@
 using namespace boost::filesystem;
 using namespace epee::file_io_utils;
 
-static constexpr const char WALLET_00fd416a_PRIMARY_ADDRESS[] =
-    "45p2SngJAPSJbqSiUvYfS3BfhEdxZmv8pDt25oW1LzxrZv9Uq6ARagiFViMGUE3gJk5VPWingCXVf1p2tyAy6SUeSHPhbve";
+class scoped_wallet_directory
+{
+public:
+    scoped_wallet_directory()
+      : directory_(temp_directory_path() / unique_path("salvium-wallet-storage-%%%%-%%%%-%%%%"))
+    {
+        create_directories(directory_);
+    }
+
+    ~scoped_wallet_directory()
+    {
+        boost::system::error_code error;
+        remove_all(directory_, error);
+    }
+
+    path file(const char *name) const { return directory_ / name; }
+
+private:
+    path directory_;
+};
+
+static std::string create_wallet_fixture(const path &wallet_file, const epee::wipeable_string &password)
+{
+    tools::wallet2 wallet;
+    wallet.generate(wallet_file.string(), password);
+    wallet.store();
+    return wallet.get_address_as_str();
+}
 
 // https://github.com/monero-project/monero/blob/67d190ce7c33602b6a3b804f633ee1ddb7fbb4a1/src/wallet/wallet2.cpp#L156
 static constexpr const char WALLET2_ASCII_OUTPUT_MAGIC[] = "MoneroAsciiDataV1";
 
+TEST(wallet_storage, safe_shared_file_writer)
+{
+    const scoped_wallet_directory files;
+    const path output = files.file("export");
+
+    ASSERT_TRUE(save_string_to_file(output.string(), "first"));
+    ASSERT_TRUE(save_string_to_file(output.string(), "replacement"));
+    std::string contents;
+    ASSERT_TRUE(load_file_to_string(output.string(), contents));
+    EXPECT_EQ("replacement", contents);
+
+#ifndef _WIN32
+    struct stat st{};
+    ASSERT_EQ(0, stat(output.string().c_str(), &st));
+    EXPECT_EQ(0600, st.st_mode & 0777);
+
+    const path victim = files.file("victim");
+    const path link = files.file("link");
+    ASSERT_TRUE(save_string_to_file(victim.string(), "unchanged"));
+    create_symlink(victim, link);
+    EXPECT_FALSE(save_string_to_file(link.string(), "redirected"));
+    ASSERT_TRUE(load_file_to_string(victim.string(), contents));
+    EXPECT_EQ("unchanged", contents);
+
+    const path hardlink = files.file("hardlink");
+    create_hard_link(victim, hardlink);
+    EXPECT_FALSE(save_string_to_file(hardlink.string(), "redirected"));
+    ASSERT_TRUE(load_file_to_string(victim.string(), contents));
+    EXPECT_EQ("unchanged", contents);
+#endif
+}
+
+TEST(wallet_storage, transaction_size_estimator_rejects_non_protocol_counts)
+{
+    tools::wallet2 wallet;
+    EXPECT_THROW(wallet.estimate_tx_size_and_weight(true, 0, 16, 2, 0), tools::error::wallet_internal_error);
+    EXPECT_THROW(wallet.estimate_tx_size_and_weight(true, 65, 16, 2, 0), tools::error::wallet_internal_error);
+    EXPECT_THROW(wallet.estimate_tx_size_and_weight(true, 1, 15, 2, 0), tools::error::wallet_internal_error);
+    EXPECT_THROW(wallet.estimate_tx_size_and_weight(true, 1, 16, 17, 0), tools::error::wallet_internal_error);
+}
+
 TEST(wallet_storage, store_to_file2file)
 {
-    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
-    const path interm_wallet_file = unit_test::data_dir / "wallet_00fd416a_copy_file2file";
-    const path target_wallet_file = unit_test::data_dir / "wallet_00fd416a_new_file2file";
+    const scoped_wallet_directory files;
+    const path source_wallet_file = files.file("source");
+    const path interm_wallet_file = files.file("intermediate");
+    const path target_wallet_file = files.file("target");
+    epee::wipeable_string password("beepbeep");
+    const std::string expected_primary_address = create_wallet_fixture(source_wallet_file, password);
 
     ASSERT_TRUE(is_file_exist(source_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(source_wallet_file.string() + ".keys"));
@@ -59,14 +134,8 @@ TEST(wallet_storage, store_to_file2file)
     ASSERT_TRUE(is_file_exist(interm_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(interm_wallet_file.string() + ".keys"));
 
-    if (is_file_exist(target_wallet_file.string()))
-        remove(target_wallet_file);
-    if (is_file_exist(target_wallet_file.string() + ".keys"))
-        remove(target_wallet_file.string() + ".keys");
     ASSERT_FALSE(is_file_exist(target_wallet_file.string()));
     ASSERT_FALSE(is_file_exist(target_wallet_file.string() + ".keys"));
-
-    epee::wipeable_string password("beepbeep");
 
     const auto files_are_expected = [&]()
     {
@@ -80,7 +149,7 @@ TEST(wallet_storage, store_to_file2file)
         tools::wallet2 w;
         w.load(interm_wallet_file.string(), password);
         const std::string primary_address = w.get_address_as_str();
-        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
+        EXPECT_EQ(expected_primary_address, primary_address);
         w.store_to(target_wallet_file.string(), password);
         files_are_expected();
     }
@@ -91,7 +160,7 @@ TEST(wallet_storage, store_to_file2file)
         tools::wallet2 w;
         w.load(target_wallet_file.string(), password);
         const std::string primary_address = w.get_address_as_str();
-        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
+        EXPECT_EQ(expected_primary_address, primary_address);
         w.store_to("", "");
         files_are_expected();
     }
@@ -101,12 +170,9 @@ TEST(wallet_storage, store_to_file2file)
 
 TEST(wallet_storage, store_to_mem2file)
 {
-    const path target_wallet_file = unit_test::data_dir / "wallet_mem2file";
+    const scoped_wallet_directory files;
+    const path target_wallet_file = files.file("target");
 
-    if (is_file_exist(target_wallet_file.string()))
-        remove(target_wallet_file);
-    if (is_file_exist(target_wallet_file.string() + ".keys"))
-        remove(target_wallet_file.string() + ".keys");
     ASSERT_FALSE(is_file_exist(target_wallet_file.string()));
     ASSERT_FALSE(is_file_exist(target_wallet_file.string() + ".keys"));
 
@@ -138,8 +204,11 @@ TEST(wallet_storage, store_to_mem2file)
 
 TEST(wallet_storage, change_password_same_file)
 {
-    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
-    const path interm_wallet_file = unit_test::data_dir / "wallet_00fd416a_copy_change_password_same";
+    const scoped_wallet_directory files;
+    const path source_wallet_file = files.file("source");
+    const path interm_wallet_file = files.file("intermediate");
+    epee::wipeable_string old_password("beepbeep");
+    const std::string expected_primary_address = create_wallet_fixture(source_wallet_file, old_password);
 
     ASSERT_TRUE(is_file_exist(source_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(source_wallet_file.string() + ".keys"));
@@ -150,14 +219,13 @@ TEST(wallet_storage, change_password_same_file)
     ASSERT_TRUE(is_file_exist(interm_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(interm_wallet_file.string() + ".keys"));
 
-    epee::wipeable_string old_password("beepbeep");
     epee::wipeable_string new_password("meepmeep");
 
     {
         tools::wallet2 w;
         w.load(interm_wallet_file.string(), old_password);
         const std::string primary_address = w.get_address_as_str();
-        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
+        EXPECT_EQ(expected_primary_address, primary_address);
         w.change_password(w.get_wallet_file(), old_password, new_password);
     }
 
@@ -165,7 +233,7 @@ TEST(wallet_storage, change_password_same_file)
         tools::wallet2 w;
         w.load(interm_wallet_file.string(), new_password);
         const std::string primary_address = w.get_address_as_str();
-        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
+        EXPECT_EQ(expected_primary_address, primary_address);
     }
 
     {
@@ -176,9 +244,12 @@ TEST(wallet_storage, change_password_same_file)
 
 TEST(wallet_storage, change_password_different_file)
 {
-    const path source_wallet_file = unit_test::data_dir / "wallet_00fd416a";
-    const path interm_wallet_file = unit_test::data_dir / "wallet_00fd416a_copy_change_password_diff";
-    const path target_wallet_file = unit_test::data_dir / "wallet_00fd416a_new_change_password_diff";
+    const scoped_wallet_directory files;
+    const path source_wallet_file = files.file("source");
+    const path interm_wallet_file = files.file("intermediate");
+    const path target_wallet_file = files.file("target");
+    epee::wipeable_string old_password("beepbeep");
+    const std::string expected_primary_address = create_wallet_fixture(source_wallet_file, old_password);
 
     ASSERT_TRUE(is_file_exist(source_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(source_wallet_file.string() + ".keys"));
@@ -189,21 +260,16 @@ TEST(wallet_storage, change_password_different_file)
     ASSERT_TRUE(is_file_exist(interm_wallet_file.string()));
     ASSERT_TRUE(is_file_exist(interm_wallet_file.string() + ".keys"));
 
-    if (is_file_exist(target_wallet_file.string()))
-        remove(target_wallet_file);
-    if (is_file_exist(target_wallet_file.string() + ".keys"))
-        remove(target_wallet_file.string() + ".keys");
     ASSERT_FALSE(is_file_exist(target_wallet_file.string()));
     ASSERT_FALSE(is_file_exist(target_wallet_file.string() + ".keys"));
 
-    epee::wipeable_string old_password("beepbeep");
     epee::wipeable_string new_password("meepmeep");
 
     {
         tools::wallet2 w;
         w.load(interm_wallet_file.string(), old_password);
         const std::string primary_address = w.get_address_as_str();
-        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
+        EXPECT_EQ(expected_primary_address, primary_address);
         w.change_password(target_wallet_file.string(), old_password, new_password);
     }
 
@@ -216,7 +282,7 @@ TEST(wallet_storage, change_password_different_file)
         tools::wallet2 w;
         w.load(target_wallet_file.string(), new_password);
         const std::string primary_address = w.get_address_as_str();
-        EXPECT_EQ(WALLET_00fd416a_PRIMARY_ADDRESS, primary_address);
+        EXPECT_EQ(expected_primary_address, primary_address);
     }
 }
 
@@ -238,12 +304,9 @@ TEST(wallet_storage, change_password_in_memory)
 
 TEST(wallet_storage, change_password_mem2file)
 {
-    const path target_wallet_file = unit_test::data_dir / "wallet_change_password_mem2file";
+    const scoped_wallet_directory files;
+    const path target_wallet_file = files.file("target");
 
-    if (is_file_exist(target_wallet_file.string()))
-        remove(target_wallet_file);
-    if (is_file_exist(target_wallet_file.string() + ".keys"))
-        remove(target_wallet_file.string() + ".keys");
     ASSERT_FALSE(is_file_exist(target_wallet_file.string()));
     ASSERT_FALSE(is_file_exist(target_wallet_file.string() + ".keys"));
 
@@ -273,12 +336,9 @@ TEST(wallet_storage, change_password_mem2file)
 
 TEST(wallet_storage, gen_ascii_format)
 {
-    const path target_wallet_file = unit_test::data_dir / "wallet_gen_ascii_format";
+    const scoped_wallet_directory files;
+    const path target_wallet_file = files.file("target");
 
-    if (is_file_exist(target_wallet_file.string()))
-        remove(target_wallet_file);
-    if (is_file_exist(target_wallet_file.string() + ".keys"))
-        remove(target_wallet_file.string() + ".keys");
     ASSERT_FALSE(is_file_exist(target_wallet_file.string()));
     ASSERT_FALSE(is_file_exist(target_wallet_file.string() + ".keys"));
 
@@ -318,12 +378,9 @@ TEST(wallet_storage, gen_ascii_format)
 
 TEST(wallet_storage, change_export_format)
 {
-    const path target_wallet_file = unit_test::data_dir / "wallet_change_export_format";
+    const scoped_wallet_directory files;
+    const path target_wallet_file = files.file("target");
 
-    if (is_file_exist(target_wallet_file.string()))
-        remove(target_wallet_file);
-    if (is_file_exist(target_wallet_file.string() + ".keys"))
-        remove(target_wallet_file.string() + ".keys");
     ASSERT_FALSE(is_file_exist(target_wallet_file.string()));
     ASSERT_FALSE(is_file_exist(target_wallet_file.string() + ".keys"));
 

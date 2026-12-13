@@ -94,7 +94,7 @@
 
 #define CREATE_TOKEN_LOCK_PERIOD                        10
 
-// HF11 block reward split
+// HF11+ block reward split. A later dedicated fork may replace this allotment.
 #define BLOCK_REWARD_TREASURY_PCT                       25  // to treasury, 21600-block unlock
 #define BLOCK_REWARD_STAKER_PCT                         20  // to stakers via yield
 
@@ -255,6 +255,8 @@
 #define HF_VERSION_REJECT_CLEARTEXT_AMOUNTS     12
 #define HF_VERSION_REJECT_POISONED_REFS         13
 #define HF_VERSION_REALIGN_RCT_INDEX            13
+#define HF_VERSION_AUDIT_RECONCILIATION         14
+#define HF14_MAINNET_HEIGHT                     ((uint64_t)643000)
 
 #define HF_VERSION_REQUIRE_VIEW_TAGS            255
 #define HF_VERSION_ENABLE_CONVERT               255
@@ -329,6 +331,7 @@ namespace config
   const uint64_t TREASURY_SAL1_MINT_PERIOD = 30*24*30; // 1 month of blocks
 
   std::string const TREASURY_ADDRESS_CARROT = "SC11ksHLFhy7H1yMk9bUZvADG1Z9ZkR1T5QMknm3RbGBbgdPkyanB2WBb5TER3MsiwJC5BnyoiYs2DBcvAfAm6JQ537iNKdtvm";
+  std::string const TREASURY_ADDRESS_CARROT_HF14 = "SC11X2JNKfs9BS9oBzZmL22FMqvEUFe4f6W1RXp5Y6iqfEyWdXXPYtoKZhYJcLVtuTfX472APDnsYequTWiHm1Zj7P2fPu4NoK";
   std::string const TREASURY_ADDRESS = "SaLvdZR6w1A21sf2Wh6jYEh1wzY4GSbT7RX6FjyPsnLsffWLrzFQeXUXJcmBLRWDzZC2YXeYe5t7qKsnrg9FpmxmEcxPHsEYfqA";
 
   // treasury payout {tx-key, output-key, anchor_enc, view_tag} tuples
@@ -614,4 +617,11 @@ namespace cryptonote
       default: throw std::runtime_error("Invalid network type");
     }
   };
+
+  inline const std::string& get_treasury_address_carrot(network_type nettype, uint64_t height)
+  {
+    if ((nettype == MAINNET || nettype == FAKECHAIN) && height >= HF14_MAINNET_HEIGHT)
+      return ::config::TREASURY_ADDRESS_CARROT_HF14;
+    return get_config(nettype).TREASURY_ADDRESS_CARROT;
+  }
 }

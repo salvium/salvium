@@ -57,6 +57,17 @@ enum { HAVE_BLOCK_MAIN_CHAIN, HAVE_BLOCK_ALT_CHAIN, HAVE_BLOCK_INVALID };
 
 namespace cryptonote
 {
+  /**
+   * Decide whether an incoming transaction needs RingCT semantic verification.
+   * A transaction already in the pool is verified again when it is supplied by
+   * a block, so block acceptance does not depend on an earlier pool decision.
+   * Transactions already in the blockchain are not rechecked against the
+   * current hard-fork rules during historical or alternative-chain handling.
+   */
+  bool should_verify_incoming_tx_semantics(relay_method tx_relay,
+                                           bool already_have,
+                                           bool already_in_blockchain);
+
    struct test_options {
      const std::pair<uint8_t, uint64_t> *hard_forks;
      const size_t long_term_block_weight_window;

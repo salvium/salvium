@@ -1502,7 +1502,6 @@ uint64_t BlockchainLMDB::add_transaction_data(const crypto::hash& blk_hash, cons
       final_source_tally += out.amount;
     }
     write_circulating_supply_data(m_cur_circ_supply_tally, source_idx, final_source_tally);
-    LOG_PRINT_L1("tx ID " << tx_id << "\n\tTally before burn = " << source_tally.str() << "\n\tTally after burn = " << final_source_tally.str());
     
     MDB_val_copy<uint64_t> burn_idx(cryptonote::asset_id_from_type("BURN"));
     boost::multiprecision::int128_t burn_tally = 0;
@@ -1543,7 +1542,6 @@ uint64_t BlockchainLMDB::add_transaction_data(const crypto::hash& blk_hash, cons
           throw0(DB_ERROR("negative supply tally detected when processing C/B/S/A/T for db transaction"));
           
       write_circulating_supply_data(m_cur_circ_supply_tally, source_idx, final_source_tally);
-      LOG_PRINT_L1("tx ID " << tx_id << "\n\tTally before burn = " << source_tally.str() << "\n\tTally after burn = " << final_source_tally.str());
 
       MDB_val_copy<uint64_t> burn_idx(cryptonote::asset_id_from_type("BURN"));
       boost::multiprecision::int128_t burn_tally = 0;
@@ -1603,7 +1601,6 @@ uint64_t BlockchainLMDB::add_transaction_data(const crypto::hash& blk_hash, cons
       boost::multiprecision::int128_t final_source_tally = source_tally + asset.second;
       write_circulating_supply_data(m_cur_circ_supply_tally, source_idx, final_source_tally);
       // Log can be changed - not burning here
-      LOG_PRINT_L1("tx ID " << tx_id << "\n\tAsset Type = " << cryptonote::asset_type_from_id(asset.first) << "\n\tTally before burn =" << source_tally.str() << "\n\tTally after burn =" << final_source_tally.str());
     }
     
     // Update burned asset tallies (subtract what was burned, BUT NOT for tokens which are being created!)
@@ -1922,7 +1919,6 @@ void BlockchainLMDB::remove_transaction_data(const crypto::hash& tx_hash, const 
       final_source_tally -= out.amount;
     }
     write_circulating_supply_data(m_cur_circ_supply_tally, source_idx, final_source_tally);
-    LOG_PRINT_L1("tx ID " << tip->data.tx_id << "\n\tTally before burn = " << source_tally.str() << "\n\tTally after burn = " << final_source_tally.str());
     
     MDB_val_copy<uint64_t> burn_idx(cryptonote::asset_id_from_type("BURN"));
     boost::multiprecision::int128_t burn_tally = 0;
@@ -1965,7 +1961,6 @@ void BlockchainLMDB::remove_transaction_data(const crypto::hash& tx_hash, const 
         if (source_tally > final_source_tally)
           throw0(DB_ERROR("numeric overflow detected when processing C/B/S/A/T for db transaction")); 
         write_circulating_supply_data(m_cur_circ_supply_tally, source_idx, final_source_tally);
-        LOG_PRINT_L1("tx ID " << tip->data.tx_id << "\n\tTally before remint =" << source_tally.str() << "\n\tTally after remint =" << final_source_tally.str());
 
         MDB_val_copy<uint64_t> burn_idx(cryptonote::asset_id_from_type("BURN"));
         boost::multiprecision::int128_t burn_tally = 0;
@@ -2021,7 +2016,6 @@ void BlockchainLMDB::remove_transaction_data(const crypto::hash& tx_hash, const 
         throw0(DB_ERROR("remove_transaction_data() - mint underflow"));
       boost::multiprecision::int128_t final_source_tally = source_tally - asset.second;
       write_circulating_supply_data(m_cur_circ_supply_tally, source_idx, final_source_tally);
-      LOG_PRINT_L1("tx ID " << tip->data.tx_id << "\n\tAsset Type = " << cryptonote::asset_type_from_id(asset.first) << "\n\tTally before undoing mint =" << source_tally.str() << "\n\tTally after undoing mint =" << final_source_tally.str());
     }
     
     // Update burned asset tallies (add what was burned, BUT NOT for tokens which were being created!)
@@ -7782,6 +7776,7 @@ void BlockchainLMDB::realign_rct_index()
     MDB_cursor *c_amounts;
     if ((result = mdb_cursor_open(txn, m_output_amounts, &c_amounts)))
       throw0(DB_ERROR(lmdb_error("Failed to open a cursor for output_amounts: ", result).c_str()));
+    std::unique_ptr<MDB_cursor, decltype(&mdb_cursor_close)> amounts_cursor(c_amounts, &mdb_cursor_close);
     const uint64_t amount0 = 0;
     MDB_val_copy<uint64_t> k0(amount0);
     MDB_val v0;
@@ -7798,6 +7793,7 @@ void BlockchainLMDB::realign_rct_index()
     }
     else if (result != MDB_NOTFOUND)
       throw0(DB_ERROR(lmdb_error("Failed to scan output_amounts: ", result).c_str()));
+    amounts_cursor.reset();
     txn.commit();
   }
   MGINFO_YELLOW("realign: read " << rct_outs.size() << " rct outputs");

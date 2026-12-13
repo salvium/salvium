@@ -1,12 +1,13 @@
 package=hidapi
-$(package)_version=0.15.0
+$(package)_version=0.16.0
 $(package)_download_path=https://github.com/libusb/hidapi/archive/refs/tags
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
-$(package)_sha256_hash=5d84dec684c27b97b921d2f3b73218cb773cf4ea915caee317ac8fc73cef8136
+$(package)_sha256_hash=bc599d295792fe515778f19ce86a49760b0ea5fc114e5258245d470609632bbf
 $(package)_linux_dependencies=libusb eudev
-$(package)_patches=missing_win_include.patch
+$(package)_patches=mingw_cancelioex.patch
 
 define $(package)_set_vars
+  $(package)_build_jobs=$(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
   $(package)_config_opts=-S . -B build
   $(package)_config_opts+=-DCMAKE_INSTALL_PREFIX=$(host_prefix)
   $(package)_config_opts+=-DCMAKE_BUILD_TYPE=Release
@@ -24,7 +25,7 @@ define $(package)_set_vars
 endef
 
 define $(package)_preprocess_cmds
-  patch -p1 < $($(package)_patch_dir)/missing_win_include.patch
+  patch -p1 < $($(package)_patch_dir)/mingw_cancelioex.patch
 endef
 
 define $(package)_config_cmds
@@ -32,7 +33,7 @@ define $(package)_config_cmds
 endef
 
 define $(package)_build_cmds
-  cmake --build build
+  cmake --build build --parallel $($(package)_build_jobs)
 endef
 
 define $(package)_stage_cmds

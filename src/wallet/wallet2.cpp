@@ -30,6 +30,7 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 #include <tuple>
 #include <queue>
@@ -171,6 +172,20 @@ std::string tools::wallet2::default_daemon_address = "";
 
 namespace
 {
+  bool has_native_binary_archive_header(const std::string &data)
+  {
+    static constexpr char archive_signature[] = "serialization::archive";
+    constexpr size_t signature_size = sizeof(archive_signature) - 1;
+
+    if (data.size() < sizeof(size_t) + signature_size)
+      return false;
+
+    size_t encoded_size = 0;
+    std::memcpy(&encoded_size, data.data(), sizeof(encoded_size));
+    return encoded_size == signature_size &&
+      std::memcmp(data.data() + sizeof(encoded_size), archive_signature, signature_size) == 0;
+  }
+
   std::string get_default_ringdb_path()
   {
     boost::filesystem::path dir = tools::get_default_data_dir();
@@ -2898,6 +2913,7 @@ void wallet2::process_new_scanned_transaction(
         // At this point, we need to clear the "locked coins" count, because otherwise we will be counting yield stakes twice in our balance
         if (!m_locked_coins.erase(pk_locked_coins)) {
           LOG_ERROR("Failed to remove protocol_tx entry from m_locked_coins - possible duplicate output key detected");
+          rebuild_locked_coins();
         }
       }
     }
@@ -2906,7 +2922,7 @@ void wallet2::process_new_scanned_transaction(
     if (tx.type == cryptonote::transaction_type::AUDIT || tx.type == cryptonote::transaction_type::STAKE) {
 
       // Add a "locked coins" entry so users don't freak out when they STAKE/AUDIT
-      m_locked_coins.insert({onetime_address, {0, tx.amount_burnt, tx.source_asset_type}});
+      m_locked_coins.insert({onetime_address, {td.m_subaddr_index.major, tx.amount_burnt, tx.source_asset_type}});
     }
 
     // update multisig info
@@ -4323,6 +4339,39 @@ std::map<std::pair<uint64_t, uint64_t>, size_t> wallet2::create_output_tracker_c
   return cache;
 }
 //----------------------------------------------------------------------------------------------------
+void wallet2::rebuild_locked_coins()
+{
+  // Older portable caches may not contain an asset type for every transfer.
+  // Preserve their serialized lock state so loading remains backward compatible.
+  if (!std::all_of(m_transfers.begin(), m_transfers.end(),
+      [](const transfer_details &td) { return !td.asset_type.empty(); }))
+    return;
+
+  // Yield locks are derived wallet state. Rebuild them from confirmed
+  // transfers so a returned STAKE/AUDIT principal cannot remain cached and be
+  // added to the protocol payout a second time.
+  m_locked_coins.clear();
+  for (const transfer_details &td : m_transfers)
+  {
+    if (td.m_tx.type == cryptonote::transaction_type::STAKE ||
+        td.m_tx.type == cryptonote::transaction_type::AUDIT)
+    {
+      m_locked_coins[td.get_public_key()] = {
+        td.m_subaddr_index.major, td.m_tx.amount_burnt, td.m_tx.source_asset_type};
+    }
+    else if (td.m_tx.type == cryptonote::transaction_type::PROTOCOL &&
+             td.m_td_origin_idx != std::numeric_limits<uint64_t>::max())
+    {
+      THROW_WALLET_EXCEPTION_IF(td.m_td_origin_idx >= m_transfers.size(),
+        error::wallet_internal_error, "protocol payout contains an invalid origin index");
+      const transfer_details &origin = m_transfers[td.m_td_origin_idx];
+      if (origin.m_tx.type == cryptonote::transaction_type::STAKE ||
+          origin.m_tx.type == cryptonote::transaction_type::AUDIT)
+        m_locked_coins.erase(origin.get_public_key());
+    }
+  }
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blocks_fetched, bool& received_money, bool check_pool, bool try_incremental, uint64_t max_blocks)
 {
   if (m_offline)
@@ -4658,6 +4707,10 @@ wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, st
     dbd.detached_tx_hashes.insert(std::move(m_transfers[i].m_txid));
   MDEBUG(transfers_detached << " transfers detached / expected " << dbd.detached_tx_hashes.size());
   m_transfers.erase(it, m_transfers.end());
+
+  // A detached payout makes its originating stake active again. Rebuild the
+  // derived lock state after removing the detached transfer suffix.
+  rebuild_locked_coins();
 
   // the output tracker cache depends upon m_transfers, which was just mangled above
   output_tracker_cache = create_output_tracker_cache();
@@ -6997,6 +7050,8 @@ void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
             catch (...)
             {
               LOG_PRINT_L0("Failed to open portable binary, trying unportable");
+              THROW_WALLET_EXCEPTION_IF(!has_native_binary_archive_header(cache_data), error::wallet_internal_error,
+                "invalid native wallet cache archive header");
               //if (use_fs) boost::filesystem::copy_file(m_wallet_file, m_wallet_file + ".unportable", boost::filesystem::copy_option::overwrite_if_exists);
               if (use_fs) tools::copy_file(m_wallet_file, m_wallet_file + ".unportable");
               std::stringstream iss;
@@ -7020,6 +7075,8 @@ void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
         catch (...)
         {
           LOG_PRINT_L0("Failed to open portable binary, trying unportable");
+          THROW_WALLET_EXCEPTION_IF(!has_native_binary_archive_header(cache_file_buf), error::wallet_internal_error,
+            "invalid native wallet cache archive header");
           //if (use_fs) boost::filesystem::copy_file(m_wallet_file, m_wallet_file + ".unportable", boost::filesystem::copy_option::overwrite_if_exists);
           if (use_fs) tools::copy_file(m_wallet_file, m_wallet_file + ".unportable");
           std::stringstream iss;
@@ -7041,6 +7098,10 @@ void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
           m_account_public_address.m_view_public_key  != m_account.get_keys().m_account_address.m_view_public_key,
           error::wallet_files_doesnt_correspond, m_keys_file, m_wallet_file);
       }
+
+      // Repair derived stake state on open. This replaces the rescan that was
+      // previously needed to remove returned principal from the total balance.
+      rebuild_locked_coins();
     }
     catch (const std::exception &ex)
     {
@@ -7394,7 +7455,7 @@ uint64_t wallet2::balance(uint32_t index_major, const std::string& asset_type, b
 
   // Iterate over the locked coins, adding them to the _locked_ balance
   for (const auto& i : m_locked_coins) {
-    if (index_major == 0 && asset_type == i.second.m_asset_type) {
+    if (index_major == i.second.m_index_major && asset_type == i.second.m_asset_type) {
       amount += i.second.m_amount;
     }
   }
@@ -10099,6 +10160,9 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
         chunk_req.outputs.push_back(req.outputs[offset + i]);
 
       const boost::lock_guard<boost::recursive_mutex> lock{m_daemon_rpc_mutex};
+      // Ring selection can outlive a remote node's HTTP keep-alive window.
+      if (offset == 0)
+        m_http_client->disconnect();
       uint64_t pre_call_credits = m_rpc_payment_state.credits;
       chunk_req.client = get_client_signature();
       bool r = epee::net_utils::invoke_http_bin("/get_outs.bin", chunk_req, chunk_daemon_resp, *m_http_client, rpc_timeout);

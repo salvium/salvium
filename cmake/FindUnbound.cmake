@@ -27,14 +27,57 @@
 
 MESSAGE(STATUS "Looking for libunbound")
 
-FIND_PATH(UNBOUND_INCLUDE_DIR
-  NAMES unbound.h
-  PATH_SUFFIXES include/ include/unbound/
-  PATHS "${PROJECT_SOURCE_DIR}"
+set(_UNBOUND_ROOT_HINTS
   ${UNBOUND_ROOT}
   $ENV{UNBOUND_ROOT}
-  /usr/local/
-  /usr/
 )
 
-find_library(UNBOUND_LIBRARIES unbound)
+if (_UNBOUND_ROOT_HINTS)
+  find_path(UNBOUND_INCLUDE_DIR
+    NAMES unbound.h
+    PATHS ${_UNBOUND_ROOT_HINTS}
+    PATH_SUFFIXES include include/unbound
+    NO_DEFAULT_PATH)
+endif()
+
+if (NOT UNBOUND_INCLUDE_DIR)
+  find_path(UNBOUND_INCLUDE_DIR
+    NAMES unbound.h
+    PATH_SUFFIXES include include/unbound
+    PATHS "${PROJECT_SOURCE_DIR}" /usr/local /usr)
+endif()
+
+if (_UNBOUND_ROOT_HINTS)
+  find_library(UNBOUND_LIBRARIES
+    NAMES unbound
+    PATHS ${_UNBOUND_ROOT_HINTS}
+    PATH_SUFFIXES lib lib64
+    NO_DEFAULT_PATH)
+endif()
+
+if (NOT UNBOUND_LIBRARIES)
+  find_library(UNBOUND_LIBRARIES NAMES unbound)
+endif()
+
+if (UNBOUND_INCLUDE_DIR)
+  foreach(_component MAJOR MINOR MICRO)
+    file(STRINGS "${UNBOUND_INCLUDE_DIR}/unbound.h" _UNBOUND_VERSION_${_component}_LINE
+      REGEX "^#define UNBOUND_VERSION_${_component} [0-9]+$")
+    string(REGEX REPLACE ".* ([0-9]+)$" "\\1" UNBOUND_VERSION_${_component}
+      "${_UNBOUND_VERSION_${_component}_LINE}")
+  endforeach()
+  set(UNBOUND_VERSION
+    "${UNBOUND_VERSION_MAJOR}.${UNBOUND_VERSION_MINOR}.${UNBOUND_VERSION_MICRO}")
+
+  if (UNBOUND_VERSION VERSION_LESS "1.26.3")
+    message(FATAL_ERROR
+      "libunbound ${UNBOUND_VERSION} is vulnerable; Salvium requires 1.26.3 or newer")
+  endif()
+endif()
+
+include(FindPackageHandleStandardArgs)
+find_package_handle_standard_args(Unbound
+  REQUIRED_VARS UNBOUND_INCLUDE_DIR UNBOUND_LIBRARIES
+  VERSION_VAR UNBOUND_VERSION)
+
+mark_as_advanced(UNBOUND_INCLUDE_DIR UNBOUND_LIBRARIES)

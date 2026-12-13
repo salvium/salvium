@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   DEBIAN_FRONTEND: noninteractive
   CMAKE_BUILD_PARALLEL_LEVEL: 2
@@ -14,71 +18,111 @@ env:
 jobs:
   unit-and-tools:
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.ccache
           key: unit-ccache-${{ runner.os }}-${{ github.sha }}
           restore-keys: unit-ccache-${{ runner.os }}-
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            contrib/depends/built
+            contrib/depends/sources
+          key: test-native-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/boost.mk', 'contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/boost/**', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
+          restore-keys: test-native-deps-${{ runner.os }}-
+
       - name: install dependencies
         run: |
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev libzmq3-dev libunbound-dev \
+            build-essential cmake pkg-config libssl-dev libzmq3-dev \
             libsodium-dev libunwind-dev liblzma-dev libreadline-dev libexpat1-dev \
             libpgm-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev \
-            protobuf-compiler libudev-dev libboost-all-dev python3 ccache gperf \
-            libtool autotools-dev automake bsdmainutils git ca-certificates
+            protobuf-compiler libudev-dev python3 ccache gperf \
+            libtool autotools-dev automake bsdmainutils git curl ca-certificates
+
+      - name: prepare pinned native test dependencies
+        run: make -j2 pinned-test-deps
 
       - name: configure debug tests
         run: |
           ccache --max-size=300M
+          TEST_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/test"
           cmake -S . -B build/ci-debug \
             -D BUILD_TESTS=ON \
+            -D BUILD_SHARED_LIBS=OFF \
             -D CMAKE_BUILD_TYPE=Debug \
+            -D CMAKE_PREFIX_PATH="$TEST_PREFIX" \
+            -D Boost_DIR="$TEST_PREFIX/lib/cmake/Boost-1.92.0" \
+            -D BOOST_IGNORE_SYSTEM_PATHS=ON \
+            -D OPENSSL_ROOT_DIR="$TEST_PREFIX" \
+            -D OPENSSL_USE_STATIC_LIBS=TRUE \
+            -D UNBOUND_ROOT="$TEST_PREFIX" \
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build focused tests
-        run: cmake --build build/ci-debug --target unit_tests block_weight hash-target-tests
+        run: cmake --build build/ci-debug --target unit_tests block_weight hash-target-tests hash-tests fix_main_security_tests daemon
 
       - name: run focused tests
-        run: ctest --test-dir build/ci-debug --output-on-failure -R "unit_tests|block_weight|hash"
+        run: ctest --test-dir build/ci-debug --output-on-failure -R "unit_tests|block_weight|hash|fix_main_security|fixed_difficulty"
 
       - name: check python tools
         run: python3 -m py_compile utils/protocol_invariants.py
 
   asan-unit:
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            contrib/depends/built
+            contrib/depends/sources
+          key: asan-native-deps-${{ runner.os }}-${{ hashFiles('contrib/depends/packages/boost.mk', 'contrib/depends/packages/unbound.mk', 'contrib/depends/packages/openssl.mk', 'contrib/depends/patches/boost/**', 'contrib/depends/patches/unbound/**', 'contrib/depends/patches/openssl/**') }}
+          restore-keys: asan-native-deps-${{ runner.os }}-
 
       - name: install dependencies
         run: |
           sudo apt update
           sudo apt install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev libzmq3-dev libunbound-dev \
+            build-essential cmake pkg-config libssl-dev libzmq3-dev \
             libsodium-dev libunwind-dev liblzma-dev libreadline-dev libexpat1-dev \
             libpgm-dev libhidapi-dev libusb-1.0-0-dev libprotobuf-dev \
-            protobuf-compiler libudev-dev libboost-all-dev python3 gperf \
-            libtool autotools-dev automake bsdmainutils git ca-certificates
+            protobuf-compiler libudev-dev python3 gperf \
+            libtool autotools-dev automake bsdmainutils git curl ca-certificates
+
+      - name: prepare pinned native test dependencies
+        run: make -j2 pinned-test-deps
 
       - name: configure asan tests
         run: |
+          TEST_PREFIX="$GITHUB_WORKSPACE/build/pinned-deps/$(contrib/depends/config.guess)/test"
           cmake -S . -B build/ci-asan \
             -D BUILD_TESTS=ON \
+            -D BUILD_SHARED_LIBS=OFF \
             -D SANITIZE=ON \
             -D CMAKE_BUILD_TYPE=Debug \
+            -D CMAKE_PREFIX_PATH="$TEST_PREFIX" \
+            -D Boost_DIR="$TEST_PREFIX/lib/cmake/Boost-1.92.0" \
+            -D BOOST_IGNORE_SYSTEM_PATHS=ON \
+            -D OPENSSL_ROOT_DIR="$TEST_PREFIX" \
+            -D OPENSSL_USE_STATIC_LIBS=TRUE \
+            -D UNBOUND_ROOT="$TEST_PREFIX" \
             -D USE_DEVICE_TREZOR=OFF
 
       - name: build asan unit tests
-        run: cmake --build build/ci-asan --target unit_tests
+        run: cmake --build build/ci-asan --target unit_tests fix_main_security_tests
 
       - name: run asan unit tests
-        run: ctest --test-dir build/ci-asan --output-on-failure -R unit_tests
+        run: ctest --test-dir build/ci-asan --output-on-failure -R "unit_tests|fix_main_security"

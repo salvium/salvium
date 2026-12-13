@@ -1,10 +1,10 @@
 package=unbound
-$(package)_version=1.25.1
+$(package)_version=1.26.3
 $(package)_download_path=https://www.nlnetlabs.nl/downloads/$(package)/
 $(package)_file_name=$(package)-$($(package)_version).tar.gz
-$(package)_sha256_hash=0fe8b6277b0959cfd17562debac0aa5f71e0b02dc4ffa9c60271c583edab586f
+$(package)_sha256_hash=9a5d920d9bfbfda561a9e14fad286f3d76906d037c5a152c75c895539da5df04
 $(package)_dependencies=openssl
-$(package)_patches=no-expat.patch gcc15-const-correctness.patch
+$(package)_patches=no-expat.patch
 
 define $(package)_set_vars
   $(package)_config_opts=--disable-shared --enable-static --without-pyunbound --prefix=$(host_prefix)
@@ -21,7 +21,6 @@ endef
 # Remove blobs
 define $(package)_preprocess_cmds
   patch -p1 < $($(package)_patch_dir)/no-expat.patch &&\
-  patch -p1 < $($(package)_patch_dir)/gcc15-const-correctness.patch &&\
   rm -f configure~ doc/*.odp doc/*.pdf contrib/*.tar.gz contrib/*.tar.bz2 &&\
   rm -rf testdata dnscrypt/testdata
 endef

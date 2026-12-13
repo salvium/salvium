@@ -53,6 +53,49 @@ bool operator !=(const key_derivation &a, const key_derivation &b) {
   return 0 != memcmp(&a, &b, sizeof(key_derivation));
 }
 
+namespace
+{
+  struct legacy_signature
+  {
+    ec_scalar c;
+    ec_scalar r;
+  };
+
+  void get_legacy_signature(std::istream &input, signature &sig)
+  {
+    legacy_signature legacy;
+    getvar(input, sizeof(legacy), &legacy);
+    sig.c = legacy.c;
+    sig.r = legacy.r;
+    sig.sign_mask = 0;
+  }
+
+  void get_legacy_signatures(std::istream &input, std::vector<signature> &signatures)
+  {
+    std::string encoded;
+    input >> encoded;
+    if (encoded.size() != signatures.size() * sizeof(legacy_signature) * 2)
+    {
+      input.setstate(std::ios_base::failbit);
+      return;
+    }
+
+    for (size_t i = 0; i < signatures.size(); ++i)
+    {
+      legacy_signature legacy;
+      const char *const begin = encoded.data() + i * sizeof(legacy_signature) * 2;
+      if (!hexdecode(begin, sizeof(legacy), &legacy))
+      {
+        input.setstate(std::ios_base::failbit);
+        return;
+      }
+      signatures[i].c = legacy.c;
+      signatures[i].r = legacy.r;
+      signatures[i].sign_mask = 0;
+    }
+  }
+}
+
 DISABLE_GCC_WARNING(maybe-uninitialized)
 
 int main(int argc, char *argv[]) {
@@ -167,7 +210,8 @@ int main(int argc, char *argv[]) {
       public_key pub;
       secret_key sec;
       signature expected, actual;
-      get(input, prefix_hash, pub, sec, expected);
+      get(input, prefix_hash, pub, sec);
+      get_legacy_signature(input, expected);
       generate_signature(prefix_hash, pub, sec, actual);
       if (expected != actual) {
         goto error;
@@ -177,7 +221,9 @@ int main(int argc, char *argv[]) {
       public_key pub;
       signature sig;
       bool expected, actual;
-      get(input, prefix_hash, pub, sig, expected);
+      get(input, prefix_hash, pub);
+      get_legacy_signature(input, sig);
+      get(input, expected);
       actual = check_signature(prefix_hash, pub, sig);
       if (expected != actual) {
         goto error;
@@ -226,7 +272,7 @@ int main(int argc, char *argv[]) {
       }
       get(input, sec, sec_index);
       expected.resize(pubs_count);
-      getvar(input, pubs_count * sizeof(signature), expected.data());
+      get_legacy_signatures(input, expected);
       actual.resize(pubs_count);
       generate_ring_signature(prefix_hash, image, pubs.data(), pubs_count, sec, sec_index, actual.data());
       if (expected != actual) {
@@ -249,7 +295,7 @@ int main(int argc, char *argv[]) {
         pubs[i] = &vpubs[i];
       }
       sigs.resize(pubs_count);
-      getvar(input, pubs_count * sizeof(signature), sigs.data());
+      get_legacy_signatures(input, sigs);
       get(input, expected);
       actual = check_ring_signature(prefix_hash, image, pubs.data(), pubs_count, sigs.data());
       if (expected != actual) {

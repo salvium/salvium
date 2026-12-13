@@ -83,11 +83,13 @@ TEST(account, encrypt_keys)
 
 TEST(account, derive_output_key)
 {
-  const std::string secret_view = "";
-  const std::string addr = "";
+  cryptonote::account_base recipient;
+  recipient.generate();
+  const std::string addr = recipient.get_public_address_str(network_type::MAINNET);
   address_parse_info address_info;
   bool ok = get_account_address_from_str(address_info, network_type::MAINNET, addr);
   ASSERT_TRUE(ok);
+  ASSERT_EQ(recipient.get_keys().m_account_address, address_info.address);
 
   std::unordered_map<crypto::public_key, subaddress_index> subaddresses = {{
     {address_info.address.m_spend_public_key, {0, 0}},
@@ -111,16 +113,13 @@ TEST(account, derive_output_key)
   }
 
   // validate we can receive them
-  crypto::secret_key secret_view_key;
-  epee::string_tools::hex_to_pod(secret_view, secret_view_key);
-  size_t i = 0;
+  const crypto::secret_key &secret_view_key = recipient.get_keys().m_view_secret_key;
   for (const auto& txkey : txkeys) {
     crypto::key_derivation derivation;
     hw::device *hw = &hw::get_device("default");
 
     ASSERT_TRUE(hw->generate_key_derivation(txkey.first, secret_view_key, derivation));
     ASSERT_TRUE(is_out_to_acc_precomp(subaddresses, txkey.second, derivation, std::vector<crypto::key_derivation>(), 0, *hw, boost::none));
-    i++;
   }
 
 }

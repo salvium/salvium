@@ -320,8 +320,9 @@ TEST(test_epee_connection, test_lifetime)
 
     while (shared_state->sock_count);
     shared_conn_ptr shared_conn(std::make_shared<shared_conn_t>());
+    const std::weak_ptr<shared_state_t> weak_state = shared_state;
     shared_state->set_handler(new command_handler_t(ZERO_DELAY,
-        [shared_state, shared_conn]{
+        [weak_state, shared_conn]{
           {
             connection_ptr conn;
             {
@@ -332,6 +333,8 @@ TEST(test_epee_connection, test_lifetime)
             if (conn)
               conn->cancel();
           }
+          const auto shared_state = weak_state.lock();
+          ASSERT_TRUE(shared_state != nullptr);
           const auto success = shared_state->foreach_connection([](context_t&){
             return true;
           });
