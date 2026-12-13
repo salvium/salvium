@@ -116,11 +116,12 @@ release-all:
 	cd $(builddir)/release && cmake -D BUILD_TESTS=ON -D CMAKE_BUILD_TYPE=Release $(topdir) && $(MAKE)
 
 pinned-security-deps:
-	$(MAKE) -C contrib/depends HOST=$(PINNED_DEPENDS_HOST) unbound_cached
+	$(MAKE) -C contrib/depends HOST=$(PINNED_DEPENDS_HOST) unbound_cached boost_cached
 	cmake -E remove_directory "$(PINNED_SECURITY_PREFIX)"
 	cmake -E make_directory "$(PINNED_SECURITY_PREFIX)"
 	tar -xf "$(OPENSSL_PINNED_ARCHIVE)" -C "$(PINNED_SECURITY_PREFIX)"
 	tar -xf "$(UNBOUND_PINNED_ARCHIVE)" -C "$(PINNED_SECURITY_PREFIX)"
+	tar -xf "$(BOOST_PINNED_ARCHIVE)" -C "$(PINNED_SECURITY_PREFIX)"
 
 # Native debug and sanitizer builds must use Boost headers compatible with the
 # pinned OpenSSL API. Ubuntu 22.04's Boost 1.74 headers predate that API.
@@ -134,7 +135,7 @@ pinned-test-deps:
 
 release-static: pinned-security-deps
 	mkdir -p $(builddir)/release
-	cd $(builddir)/release && cmake $(NATIVE_CMAKE_GENERATOR) $(CMAKE_ARGS) -D OPENSSL_ROOT_DIR="$(PINNED_SECURITY_PREFIX)" -D OPENSSL_USE_STATIC_LIBS=TRUE -D UNBOUND_ROOT="$(PINNED_SECURITY_PREFIX)" -D STATIC=ON -D BUILD_64=ON -D CMAKE_BUILD_TYPE=Release $(topdir) && $(MAKE)
+	cd $(builddir)/release && cmake $(NATIVE_CMAKE_GENERATOR) $(CMAKE_ARGS) -D CMAKE_PREFIX_PATH="$(PINNED_SECURITY_PREFIX)" -D Boost_DIR="$(PINNED_SECURITY_PREFIX)/lib/cmake/Boost-1.92.0" -D BOOST_IGNORE_SYSTEM_PATHS=ON -D OPENSSL_ROOT_DIR="$(PINNED_SECURITY_PREFIX)" -D OPENSSL_USE_STATIC_LIBS=TRUE -D UNBOUND_ROOT="$(PINNED_SECURITY_PREFIX)" -D STATIC=ON -D BUILD_64=ON -D CMAKE_BUILD_TYPE=Release $(topdir) && $(MAKE)
 
 coverage:
 	mkdir -p $(builddir)/debug
