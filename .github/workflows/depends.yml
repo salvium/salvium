@@ -40,43 +40,53 @@ jobs:
           - name: "RISCV 64bit"
             host: "riscv64-linux-gnu"
             packages: "python3 gperf g++-riscv64-linux-gnu"
+            binary_format: "RISC-V"
           - name: "ARM v7"
             host: "arm-linux-gnueabihf"
             packages: "python3 gperf g++-arm-linux-gnueabihf"
+            binary_format: "ARM"
           - name: "ARM v8"
             host: "aarch64-linux-gnu"
             packages: "python3 gperf g++-aarch64-linux-gnu"
+            binary_format: "ARM aarch64"
             release: true
             archive_suffix: "ubuntu22.04-linux-aarch64"
           - name: "i686 Win"
             host: "i686-w64-mingw32"
             packages: "python3 g++-mingw-w64-i686"
+            binary_format: "PE32 executable"
           - name: "i686 Linux"
             host: "i686-pc-linux-gnu"
             packages: "gperf cmake g++-multilib python3-zmq"
+            binary_format: "Intel 80386"
           - name: "Win64"
             host: "x86_64-w64-mingw32"
             packages: "cmake python3 g++-mingw-w64-x86-64"
+            binary_format: "PE32+ executable"
             release: true
             archive_suffix: "win64"
           - name: "x86_64 Linux"
             host: "x86_64-unknown-linux-gnu"
             packages: "gperf cmake python3-zmq libdbus-1-dev libharfbuzz-dev"
+            binary_format: "x86-64"
             release: true
             archive_suffix: "ubuntu22.04-linux-x86_64"
           - name: "Cross-Mac x86_64"
             host: "x86_64-apple-darwin"
             packages: "cmake imagemagick libcap-dev librsvg2-bin libz-dev libbz2-dev libtiff-tools python3-dev python3-setuptools-git"
+            binary_format: "Mach-O 64-bit x86_64"
             release: true
             archive_suffix: "macos-x86_64"
           - name: "Cross-Mac aarch64"
             host: "aarch64-apple-darwin"
             packages: "cmake imagemagick libcap-dev librsvg2-bin libz-dev libbz2-dev libtiff-tools python3-dev python3-setuptools-git"
+            binary_format: "Mach-O 64-bit arm64"
             release: true
             archive_suffix: "macos-aarch64"
           - name: "x86_64 Freebsd"
             host: "x86_64-unknown-freebsd"
             packages: "gperf cmake python3-zmq libdbus-1-dev libharfbuzz-dev"
+            binary_format: "x86-64"
               #          - name: "ARMv8 Android"
               #            host: "aarch64-linux-android"
               #            packages: "gperf cmake python3"
@@ -127,16 +137,22 @@ jobs:
         set -euo pipefail
         EXPECTED_VERSION="$(sed -n 's/^#define DEF_SALVIUM_VERSION "\([^"]*\)"/\1/p' src/version.cpp.in)"
         test "$GITHUB_REF_NAME" = "v${EXPECTED_VERSION}"
-    - name: validate release binaries
-      if: ${{ matrix.toolchain.release == true }}
+    - name: validate target binaries
       run: |
         set -euo pipefail
         BIN_DIR="$GITHUB_WORKSPACE/build/${{ matrix.toolchain.host }}/release/bin"
         test -d "$BIN_DIR"
-        compgen -G "$BIN_DIR/salviumd*" > /dev/null
-        compgen -G "$BIN_DIR/salvium-wallet-cli*" > /dev/null
-        compgen -G "$BIN_DIR/salvium-wallet-rpc*" > /dev/null
-        file "$BIN_DIR"/salviumd* "$BIN_DIR"/salvium-wallet-cli* "$BIN_DIR"/salvium-wallet-rpc*
+        EXE_SUFFIX=""
+        case "${{ matrix.toolchain.host }}" in
+          *-mingw32) EXE_SUFFIX=".exe" ;;
+        esac
+        for program in salviumd salvium-wallet-cli salvium-wallet-rpc; do
+          binary="$BIN_DIR/${program}${EXE_SUFFIX}"
+          test -f "$binary"
+          description="$(file -b "$binary")"
+          printf '%s: %s\n' "$binary" "$description"
+          grep -F -- "${{ matrix.toolchain.binary_format }}" <<< "$description"
+        done
 
     - name: verify native release version
       if: ${{ matrix.toolchain.host == 'x86_64-unknown-linux-gnu' }}
@@ -157,7 +173,14 @@ jobs:
         ARCHIVE="salvium-${RELEASE_REF}-${{ matrix.toolchain.archive_suffix }}.zip"
         BIN_DIR="$GITHUB_WORKSPACE/build/${{ matrix.toolchain.host }}/release/bin"
         STAGE_DIR="$(mktemp -d)"
-        cp "$BIN_DIR"/salviumd* "$BIN_DIR"/salvium-wallet-cli* "$BIN_DIR"/salvium-wallet-rpc* "$STAGE_DIR/"
+        EXE_SUFFIX=""
+        case "${{ matrix.toolchain.host }}" in
+          *-mingw32) EXE_SUFFIX=".exe" ;;
+        esac
+        cp "$BIN_DIR/salviumd${EXE_SUFFIX}" \
+          "$BIN_DIR/salvium-wallet-cli${EXE_SUFFIX}" \
+          "$BIN_DIR/salvium-wallet-rpc${EXE_SUFFIX}" \
+          "$STAGE_DIR/"
         (cd "$STAGE_DIR" && zip -9 "$GITHUB_WORKSPACE/$ARCHIVE" ./*)
         sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
         echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
@@ -197,7 +220,10 @@ jobs:
     - name: publish release archives
       run: |
         set -euo pipefail
-        for archive in salvium-${GITHUB_REF_NAME//\//-}-*.zip; do
+        shopt -s nullglob
+        archives=(salvium-${GITHUB_REF_NAME//\//-}-*.zip)
+        test "${#archives[@]}" -eq 5
+        for archive in "${archives[@]}"; do
           sha256sum -c "$archive.sha256"
           aws s3 cp "$archive" "s3://${{ vars.S3_BUCKET }}/$(basename "$archive")" --acl public-read
           aws s3 cp "$archive.sha256" "s3://${{ vars.S3_BUCKET }}/$(basename "$archive").sha256" --acl public-read
